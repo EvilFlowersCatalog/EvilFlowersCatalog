@@ -23,7 +23,7 @@ class PromptPrefixTests(TurnTestCase):
         client = ScriptedClient(rounds)
         request = RequestFactory().post("/assistant/v1/chats")
         request.user = self.reader
-        with mock.patch.object(turn, "OllamaClient", return_value=client):
+        with mock.patch.object(turn, "make_client", return_value=client):
             list(turn.run(request, chat, text, language=language))
         return client.requests
 
@@ -40,7 +40,9 @@ class PromptPrefixTests(TurnTestCase):
         # The language pin follows the user message instead of closing the request.
         first = requests[0]["messages"]
         self.assertEqual(first[-2]["role"], "user")
-        self.assertEqual(first[-1], {"role": "system", "content": services.language_instruction("sk")})
+        pin = services.language_instruction("sk", "Máte niečo o Analytical Engine?")
+        self.assertEqual(first[-1], {"role": "system", "content": pin})
+        self.assertTrue(pin.startswith("Answer in Slovak"))
         self.assertEqual(requests[1]["messages"][-1]["role"], "tool")
 
         attributes = requests[1]["span_attributes"]

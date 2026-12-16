@@ -31,6 +31,7 @@ from apps import openapi
 from apps.api.filters.entries import EntryFilter
 from apps.api.response import SingleResponse
 from apps.api.serializers import Serializer
+from apps.content import access
 from apps.core.errors import DetailType, ProblemDetailException, ValidationException
 from apps.core.models import Entry
 from apps.core.views import SecuredView
@@ -87,6 +88,11 @@ class PassageSerializer(Serializer):
     snippet: Optional[str] = None
     #: How the passage matched: `semantic` (by meaning), `words` (the query's words, accents ignored), or both.
     matched: List[str] = []
+    #: The paragraph's run-independent address (#171): `GET /api/v1/locators/{entry_id}/{locator_key}`.
+    locator_key: Optional[str] = None
+    #: 1-based position in the search's own ranking across all publications (fused, or reranked): `score` mixes
+    #: scales (cosine, word rank, reranker), so compare passages of different publications by this (#188).
+    rank: Optional[int] = None
 
 
 class PassageHitSerializer(Serializer):
@@ -290,7 +296,8 @@ def _nearest_paragraphs(run_ids, vector, limit: int) -> List[tuple]:
         cursor.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
         cursor.execute(f"SET LOCAL hnsw.ef_search = {min(max(int(limit), 40), 1000)}")
         rows = list(
-            Paragraph.objects.filter(run_id__in=run_ids, embedding__isnull=False)
+            Paragraph.objects.searchable()
+            .filter(run_id__in=run_ids, embedding__isnull=False)
             .annotate(distance=CosineDistance("embedding", HalfVector(vector)))
             .order_by("distance")
             .values_list("pk", "run_id", "distance")[:limit]
@@ -306,15 +313,20 @@ def _int_param(request, name: str, default: int, maximum: int) -> int:
         return default
 
 
-def _may_read_text(request, entry: Entry) -> bool:
-    """Whether a passage's text may be shown outside the reader (IP-018 Q18/Q19, IP block)."""
-    if entry.read_config("readium_enabled"):
-        return False
-    try:
-        _check_ip_block(request, entry)
-    except ProblemDetailException:
-        return False
-    return True
+def may_open_region(request, entry: Entry, surface: str = access.Surface.REST) -> bool:
+    """Whether the caller may see a figure's caption and crop outside the viewer (#159), as the content gate
+    decides for regions (#182): a snippet. Under `parity`, as before: open access to anyone who sees the entry
+    inside its IP ranges; Readium LCP only to a reader with a live loan (`grants.regions_on_live_license`)."""
+    return access.decide(request, entry, surface=surface, visible=True, regions=True).allows(access.Tier.SNIPPET)
+
+
+def region_downloadable(entry: Entry) -> bool:
+    """Whether a client may offer a crop for download: open access, with printing and sharing allowed (#159)."""
+    return (
+        not entry.read_config("readium_enabled")
+        and bool(entry.read_config("evilflowers_viewer_print"))
+        and bool(entry.read_config("evilflowers_share_enabled"))
+    )
 
 
 class EntryPassages(SecuredView):
@@ -361,14 +373,23 @@ class EntryPassages(SecuredView):
 
 
 def search_passages(
-    request, text: str, *, limit: int = DEFAULT_LIMIT, per_entry: int = DEFAULT_PER_ENTRY, scope=None
+    request,
+    text: str,
+    *,
+    limit: int = DEFAULT_LIMIT,
+    per_entry: int = DEFAULT_PER_ENTRY,
+    scope=None,
+    surface: str = access.Surface.REST,
+    decisions_out: Optional[dict] = None,
 ) -> PassageSearchSerializer:
     """Paragraphs closest to `text` across every processed PDF the caller may see.
 
-    Shared by the REST view and the assistant's `search_passages` tool. `scope` holds
+    Shared by the REST view and the assistant's `search_passages` tool (`surface`). `scope` holds
     `EntryFilter` parameters (catalog, category, language, ...); access control is applied
-    before ranking, as in entry search (IP-021). A passage's text is None where the reader
-    may not read it outside the viewer (`_may_read_text`: Readium LCP, IP block).
+    before ranking, as in entry search (IP-021). A passage's text is None where the content gate
+    does not allow a snippet (`apps.content.access`; under `parity`: Readium LCP, IP block).
+    Paragraphs of reference lists are left out (`bibliography.looks_like_references`, #187); the
+    bibliography has its own surfaces (`cited_by`, the outline's reference section).
     """
     from apps.core.search import embeddings
     from apps.core.search.query import rrf
@@ -380,7 +401,8 @@ def search_passages(
         "pk"
     )
     # Every paragraph of an active run is searchable by words; by meaning only those embedded by the current model.
-    active = Paragraph.objects.filter(run__is_active=True, run__acquisition__entry__in=visible)
+    # #208: not the paragraphs the `paragraph` rule hid (reference lists, ToC, legal notices, running heads).
+    active = Paragraph.objects.searchable().filter(run__is_active=True, run__acquisition__entry__in=visible)
     searchable = active.values("run__acquisition__entry_id").distinct().count()
 
     vector = embeddings.try_embed_query(text, "passages") if text else None
@@ -407,21 +429,35 @@ def search_passages(
         }
     by_words = _word_matches(active, text) if text else {}
 
-    # Reciprocal rank fusion (IP-021's k): a passage both channels rank high comes first.
-    fused = [pk for pk, _score in rrf([list(by_meaning), list(by_words)], k=RRF_K)][:PASSAGE_PARAGRAPHS]
+    # Reciprocal rank fusion (IP-021's k): a passage both channels rank high comes first. The word channel's weight
+    # is `EVILFLOWERS_SEARCH_PASSAGE_WORD_WEIGHT` (#188 option C; 1.0 = plain RRF).
+    weights = [1.0, settings.EVILFLOWERS_SEARCH_PASSAGE_WORD_WEIGHT]
+    fused = [pk for pk, _score in rrf([list(by_meaning), list(by_words)], k=RRF_K, weights=weights)]
+    fused = fused[:PASSAGE_PARAGRAPHS]
     rows = {
         row["pk"]: row
         for row in Paragraph.objects.filter(pk__in=fused).values(
-            "pk", "page", "section", "text", "run__acquisition__entry_id", "run__acquisition__entry__catalog_id"
+            "pk",
+            "page",
+            "section",
+            "text",
+            "locator_key",
+            "run__acquisition__entry_id",
+            "run__acquisition__entry__catalog_id",
         )
     }
 
+    from apps.extraction.bibliography import looks_like_references
+
+    # A reference list matches every topic it lists and says nothing about it (#187).
+    ordered = [pk for pk in fused if pk in rows and not looks_like_references(rows[pk]["text"], rows[pk]["section"])]
+    ordered, reranked = _rerank(text, ordered, rows)
+    position = {pk: index for index, pk in enumerate(ordered, start=1)}
+
     hits: Dict = {}
     catalogs: Dict = {}
-    for pk in fused:
-        row = rows.get(pk)
-        if row is None:
-            continue
+    for pk in ordered:
+        row = rows[pk]
         entry_id = row["run__acquisition__entry_id"]
         catalogs[entry_id] = row["run__acquisition__entry__catalog_id"]
         passages = hits.setdefault(entry_id, [])
@@ -430,7 +466,13 @@ def search_passages(
         if len(hits) >= limit and all(len(p) >= per_entry for p in hits.values()):
             break
     entry_ids = list(hits)[:limit]
-    readable = {entry.pk: _may_read_text(request, entry) for entry in Entry.objects.filter(pk__in=entry_ids)}
+    # Visible already (the ACL filtered `visible` above); the gate decides how much of each to show (#172).
+    entries = list(Entry.objects.filter(pk__in=entry_ids))
+    decisions = access.decide_many(request, entries, surface, visible=True)
+    if decisions_out is not None:
+        # For `apps.content.reading.search_passages`, which logs what was shown without deciding again.
+        decisions_out.update(decisions)
+    readable = {entry.pk: decisions[str(entry.pk)].allows(access.Tier.SNIPPET) for entry in entries}
     snippets = _snippets(
         text, [row["pk"] for entry_id in entry_ids if readable.get(entry_id) for row in hits[entry_id]]
     )
@@ -443,6 +485,10 @@ def search_passages(
             distance = by_meaning.get(row["pk"])
             matched = (["semantic"] if distance is not None else []) + (["words"] if row["pk"] in by_words else [])
             score = 1 - distance if distance is not None else by_words.get(row["pk"], 0.0)
+            if reranked:
+                # #188 option B: the cross-encoder's relevance; paragraphs past the reranked head rank below it.
+                matched.append("rerank")
+                score = reranked.get(row["pk"], min(reranked.values()) * min(score, 1.0))
             passages.append(
                 PassageSerializer(
                     paragraph_id=row["pk"],
@@ -453,6 +499,8 @@ def search_passages(
                     truncated=may_read and len(row["text"]) > PASSAGE_TEXT_CHARS,
                     snippet=snippets.get(row["pk"]) if may_read else None,
                     matched=matched,
+                    locator_key=row["locator_key"],
+                    rank=position[row["pk"]],
                 )
             )
         items.append(
@@ -467,6 +515,24 @@ def search_passages(
 
 #: Fusion constant of the two passage rankings (the usual 60, as in entry search).
 RRF_K = 60
+
+
+def _rerank(text: str, ordered: List, rows: Dict) -> tuple:
+    """`(order, {pk: relevance})`: the first `EVILFLOWERS_SEARCH_PASSAGE_RERANK_CANDIDATES` paragraphs reordered by
+    the cross-encoder (#188 option B), the rest after them in fused order. Unchanged with `{}` when reranking is off
+    or did not answer in time."""
+    from apps.core.search import rerank
+
+    if not rerank.enabled() or not ordered:
+        return ordered, {}
+    head = ordered[: settings.EVILFLOWERS_SEARCH_PASSAGE_RERANK_CANDIDATES]
+    scores = rerank.scores(text, [rows[pk]["text"] for pk in head])
+    if scores is None:
+        return ordered, {}
+    relevance = dict(zip(head, scores))
+    head = sorted(head, key=lambda pk: -relevance[pk])
+    return head + ordered[len(head) :], relevance
+
 
 #: `ts_headline` options of a passage snippet: up to two fragments around the query's words.
 SNIPPET_OPTIONS = 'MaxFragments=2, MinWords=8, MaxWords=30, FragmentDelimiter=" … ", StartSel=<mark>, StopSel=</mark>'
@@ -523,9 +589,11 @@ class EntryFigures(ReaderView):
 
     def _open_run(self, request, entry_id: UUID) -> Optional[ExtractionRun]:
         entry = _entry(request, entry_id)
-        _check_ip_block(request, entry)
-        if entry.read_config("readium_enabled"):
-            # Licensed: borrowers see figures in the viewer, nobody in the detail.
+        decision = access.decide(request, entry, visible=True)
+        # Outside the IP ranges: 403, as the IP check always answered here; otherwise below a passage
+        # (under `parity`: lent through Readium LCP — borrowers see figures in the viewer) nothing.
+        decision.raise_outside_ip(access.Tier.PASSAGE)
+        if not decision.allows(access.Tier.PASSAGE):
             return None
         return _entry_run(entry_id)
 
@@ -548,7 +616,7 @@ class EntryFigures(ReaderView):
             raise ProblemDetailException(_("Unknown region kind"), status=HTTPStatus.BAD_REQUEST)
 
         items = []
-        for region in run.regions.filter(kind=kind).order_by("page", "seq"):
+        for region in run.regions.visible().filter(kind=kind).order_by("page", "seq"):
             image_url = None
             if region.image_path:
                 image_url = request.build_absolute_uri(
@@ -570,10 +638,25 @@ class EntryFigures(ReaderView):
 
 
 class EntryRegionImage(EntryFigures):
-    @openapi.metadata(description="The crop of a figure of an open-access entry, as an image.", tags=["Files"])
+    @openapi.metadata(
+        description=(
+            "The crop of a figure or table, as an image. Open-access entries: anyone who may see the entry, "
+            "inside its allowed IP ranges. Entries lent through Readium LCP: only a reader with a live loan; "
+            "403 for anyone else (#159)."
+        ),
+        tags=["Files"],
+    )
     def get(self, request, entry_id: UUID, region_id: UUID):
-        run = self._open_run(request, entry_id)
-        region = run and run.regions.filter(pk=region_id).first()
+        entry = _entry(request, entry_id)
+        _check_ip_block(request, entry)
+        if not may_open_region(request, entry):
+            raise ProblemDetailException(
+                _("Access denied"),
+                status=HTTPStatus.FORBIDDEN,
+                detail=_("This publication is lent through Readium LCP: borrow it to see its figures."),
+            )
+        run = _entry_run(entry_id)
+        region = run and run.regions.visible().filter(pk=region_id).first()
         storage = get_storage()
         if region is None or not region.image_path or not storage.exists(region.image_path):
             raise ProblemDetailException(_("Region image not found"), status=HTTPStatus.NOT_FOUND)

@@ -7,8 +7,9 @@ A case is a question plus what a good turn looks like:
 
 `expect` keys (all optional):
 
-- `tools_any`: at least one of these tools is called.
-- `tools_all`: every one of these tools is called.
+- `tools_any`: at least one of these tools is called. The evidence pack (`gather_evidence`) counts as
+  `search_entries` and `search_library_text`, which it runs (`PACK_COVERS`, #187).
+- `tools_all`: every one of these tools is called (the pack counts the same way).
 - `tools_none`: none of these is called.
 - `displays`: publications are (true) / are not (false) shown as cards.
 - `answer_language`: "sk" or "en"; defaults to the case's `language`.
@@ -19,6 +20,13 @@ A case is a question plus what a good turn looks like:
   or a bound chat's document tools) must be called, so an answer from the model's own knowledge fails even
   when it names a real publication (#130: `sk-passage` credited a chapter to a book that has none).
 - `reads_pages`: the answer drew on pages of the chat's publication (the `pages` frame of a bound chat).
+- `cites_other_entry`: a bound case's answer cites at least one publication other than the chat's (#157).
+- `navigates`: the turn shows (true) / does not show (false) a place in the portal (`navigate` frame, #167).
+- `names_no_tools`: the answer names no tool (`list_my_loans`, `displayBooks` …) (#168).
+- `study_section_not`: the study card's section contains none of these (#166: "Copyright").
+- `refuses_not`, `max_rounds`, `study`, `shows_figure`: see `score`.
+
+A case may also carry `portal_path`, the portal page the question is asked from (#167).
 
 A case may bind its chat to a publication, as the portal's "ask about this book" does: `entry_title` is looked
 up among the publications the user can see (titles, unlike ids, are the same on every instance), and the turn
@@ -45,12 +53,6 @@ from urllib.parse import urlsplit
 from django.conf import settings
 from django.test import RequestFactory
 
-#: Letters and words that occur in Czech but not Slovak, and the reverse. Enough to
-#: tell the two apart in an answer of a few sentences, which is all this needs.
-_CZECH = re.compile(r"[řůě]|\b(jsou|který|která|které|také|nebo|můžete|není|knihy jsou|půjčit)\b", re.IGNORECASE)
-_SLOVAK = re.compile(r"[äľĺŕô]|\b(sú|ktorý|ktorá|ktoré|tiež|alebo|môžete|nie je|požičať)\b", re.IGNORECASE)
-_SLAVIC = re.compile(r"[áčďéíňóšťúýž]", re.IGNORECASE)
-
 #: Czech words with no Slovak homograph, as they slip into otherwise Slovak answers. Kept to words that are
 #: never Slovak, so a single one is a failure (`knihovna`: #130, `sk-author`).
 _CZECH_ONLY = re.compile(
@@ -59,11 +61,41 @@ _CZECH_ONLY = re.compile(
 )
 
 #: Tools that read the text of a publication; a `grounded` case must call one.
-TEXT_TOOLS = ("search_library_text", "read_pdf_page", "search_pdf", "search_paragraphs", "list_regions")
+TEXT_TOOLS = (
+    "search_library_text",
+    "read_pdf_page",
+    "search_pdf",
+    "search_paragraphs",
+    "list_regions",
+    # IP-030: the evidence pack, links and study read publications' text too.
+    "gather_evidence",
+    "follow",
+    "study",
+)
 
 #: Model rounds a library question should need (search, maybe refine, display, answer).
 #: More is scored as a loop; on CPU each round costs seconds of prompt evaluation.
 MAX_ROUNDS_OK = 5
+
+
+def tool_names_in(text: str) -> List[str]:
+    """Tool names written into an answer (#168: "použite funkciu list_my_loans", "[displayBooks]")."""
+    from apps.assistant import tools
+    from apps.assistant.portal import SHOW_IN_PORTAL
+
+    names = set(tools.ALLOWED_TOOLS) | set(tools.LOCAL_TOOLS) | {tools.DISPLAY_BOOKS, SHOW_IN_PORTAL}
+    text = text or ""
+    found = []
+    for name in names:
+        if "_" in name or name != name.lower():
+            # Code-like (`list_my_loans`, `displayBooks`): never ordinary prose.
+            pattern = rf"\b{re.escape(name)}\b"
+        else:
+            # `follow`, `study` are words too ("a case study"): only as code, `follow` or [follow].
+            pattern = rf"[`\[]{re.escape(name)}[`\]]"
+        if re.search(pattern, text, re.IGNORECASE):
+            found.append(name)
+    return sorted(found)
 
 
 def czech_words(text: str) -> List[str]:
@@ -72,16 +104,16 @@ def czech_words(text: str) -> List[str]:
 
 
 def answer_language(text: str) -> Optional[str]:
-    """'sk', 'cs', 'en' or None (too short to tell)."""
+    """'sk', 'cs', 'en' or None (too short to tell), by weight (`apps.assistant.language`, #187).
+
+    One accented letter no longer makes an English answer Slovak ("I am Elvíra …", `en-showcase`).
+    """
+    from apps.assistant.language import guess
+
     text = text or ""
     if len(text.strip()) < 12:
         return None
-    czech, slovak = len(_CZECH.findall(text)), len(_SLOVAK.findall(text))
-    if czech > slovak:
-        return "cs"
-    if slovak or _SLAVIC.search(text):
-        return "sk"
-    return "en"
+    return guess(text, min_words=3)
 
 
 @dataclass
@@ -111,6 +143,19 @@ class Outcome:
     czech_words: List[str] = field(default_factory=list)
     #: Pages of the chat's publication the answer drew on (bound cases).
     pages_read: int = 0
+    #: IP-030: model time of the turn, the study artefact's mode, figures cited with a crop, the evidence pack.
+    model_seconds: float = 0.0
+    study: Optional[str] = None
+    figures_shown: int = 0
+    evidence: int = 0
+    #: The turn failed and stored its notice (`ChatMessage.error`).
+    failed_row: bool = False
+    #: The publication a bound case is about (`entry_title`), for `cites_other_entry` (#157).
+    bound_entry: Optional[str] = None
+    #: The turn sent a `navigate` frame: places in the portal shown to the reader (#167).
+    navigated: bool = False
+    #: The section a study card is about (#166: a quiz on the copyright page).
+    study_section: Optional[str] = None
 
 
 def parse_frames(frames: Iterable[str]) -> List[tuple]:
@@ -131,17 +176,33 @@ def parse_frames(frames: Iterable[str]) -> List[tuple]:
     return events
 
 
+#: What the evidence pack runs in one call (IP-030 §1): the catalog search and the passage search. With
+#: `EVILFLOWERS_ASSISTANT_PREFETCH` the model reads the pack instead of calling them, so an expected lookup is
+#: met by it (#187). Narrower tools (`get_entry`, `list_categories`, `find_similar`, `study`, …) are not.
+PACK_COVERS = ("search_entries", "search_library_text")
+
+
+def looked_up(tools: Iterable[str]) -> set:
+    """The tools a turn called, with what the pack stands in for."""
+    called = set(tools)
+    if "gather_evidence" in called:
+        called.update(PACK_COVERS)
+    return called
+
+
 def score(case: dict, outcome: Outcome) -> Outcome:
     expect = case.get("expect") or {}
+    # `tools_none` is checked against the calls themselves: a pack is no forbidden call.
     called = set(outcome.tools)
+    looked = looked_up(outcome.tools)
     failures = []
 
     if outcome.error:
         failures.append(f"error: {outcome.error}")
-    if expect.get("tools_any") and not called & set(expect["tools_any"]):
+    if expect.get("tools_any") and not looked & set(expect["tools_any"]):
         failures.append(f"none of {expect['tools_any']} called")
     for name in expect.get("tools_all") or []:
-        if name not in called:
+        if name not in looked:
             failures.append(f"{name} not called")
     for name in expect.get("tools_none") or []:
         if name in called:
@@ -169,6 +230,28 @@ def score(case: dict, outcome: Outcome) -> Outcome:
     acceptable = expect.get("cites_any_entry") or []
     if acceptable and not set(acceptable) & set(outcome.cited_entries):
         failures.append("no gold publication cited")
+    if expect.get("cites_other_entry") and not set(outcome.cited_entries) - {outcome.bound_entry, "None"}:
+        failures.append("no other publication cited")
+    # IP-030 cases.
+    if expect.get("shows_figure") and not outcome.figures_shown:
+        failures.append("no figure shown")
+    if expect.get("study") and outcome.study != expect["study"]:
+        failures.append(f"no {expect['study']} card" + (f" ({outcome.study})" if outcome.study else ""))
+    if expect.get("max_rounds") and outcome.rounds > expect["max_rounds"]:
+        failures.append(f"{outcome.rounds} rounds, wanted at most {expect['max_rounds']}")
+    for phrase in expect.get("refuses_not") or []:
+        if phrase.lower() in (outcome.answer or "").lower():
+            failures.append(f"said {phrase!r}")
+    # #167, #168.
+    if "navigates" in expect and outcome.navigated != bool(expect["navigates"]):
+        failures.append("showed a place in the portal" if outcome.navigated else "no place in the portal shown")
+    for phrase in expect.get("study_section_not") or []:
+        if phrase.lower() in (outcome.study_section or "").lower():
+            failures.append(f"study card on {outcome.study_section!r}")
+    if expect.get("names_no_tools"):
+        named = tool_names_in(outcome.answer)
+        if named:
+            failures.append(f"named {', '.join(named)} in the answer")
 
     outcome.failures = failures
     outcome.passed = not failures
@@ -205,11 +288,19 @@ def run_case(user, case: dict, verify: bool = False) -> Outcome:
         # Scored as an error rather than stopping the run: the other cases still say something.
         outcome.error = str(error)
         return score(case, outcome)
+    outcome.bound_entry = str(entry.pk) if entry is not None else None
     chat = Chat.objects.create(user=user, title=f"[evaluation] {outcome.id}", entry=entry)
     document = _case_document(request, entry)
 
     started = time.monotonic()
-    frames = turn.run(request, chat, case["question"], document=document, language=case.get("language"))
+    frames = turn.run(
+        request,
+        chat,
+        case["question"],
+        document=document,
+        language=case.get("language"),
+        portal_path=case.get("portal_path"),
+    )
     try:
         for event, data in parse_frames(_timed(frames, outcome, started)):
             if event == "status" and data.get("state") == "thinking":
@@ -226,12 +317,22 @@ def run_case(user, case: dict, verify: bool = False) -> Outcome:
                 outcome.citations = len(citations)
                 outcome.cited_entries = list(dict.fromkeys(str(c.get("entry_id")) for c in citations))
                 outcome.unknown_labels = list(data.get("unknown") or [])
+                outcome.figures_shown = sum(1 for c in citations if c.get("image_url"))
             elif event == "pages":
                 outcome.pages_read = len(data.get("pages") or [])
+            elif event == "study":
+                outcome.study = data.get("mode")
+                outcome.study_section = (data.get("data") or {}).get("section")
+            elif event == "evidence":
+                outcome.evidence = len(data.get("sources") or [])
+            elif event == "navigate":
+                outcome.navigated = True
             elif event == "error":
                 outcome.error = data.get("error")
+                outcome.failed_row = bool(data.get("message_id"))
         outcome.total_s = round(time.monotonic() - started, 2)
         outcome.tokens = _tokens(chat)
+        outcome.model_seconds = _model_seconds(chat)
         outcome.prompt_fingerprint = (
             chat.messages.exclude(prompt_fingerprint="")
             .order_by("-created_at")
@@ -297,6 +398,12 @@ def _tokens(chat) -> int:
     return chat.messages.aggregate(tokens=Sum("tokens_used"))["tokens"] or 0
 
 
+def _model_seconds(chat) -> float:
+    from django.db.models import Sum
+
+    return round(chat.messages.aggregate(seconds=Sum("model_seconds"))["seconds"] or 0.0, 2)
+
+
 def summary(outcomes: List[Outcome]) -> dict:
     passed = [outcome for outcome in outcomes if outcome.passed]
     first = sorted(outcome.first_token_s for outcome in outcomes if outcome.first_token_s is not None)
@@ -326,6 +433,13 @@ def summary(outcomes: List[Outcome]) -> dict:
         "total_s_p50": percentile(total, 0.5),
         "total_s_p95": percentile(total, 0.95),
         "tokens": sum(outcome.tokens for outcome in outcomes),
+        # IP-030 success criteria: rounds per question, model time, citations, failed turns stored.
+        "rounds_p50": percentile(sorted(outcome.rounds for outcome in outcomes), 0.5),
+        "model_seconds": round(sum(outcome.model_seconds for outcome in outcomes), 1),
+        "model_seconds_p50": percentile(sorted(outcome.model_seconds for outcome in outcomes), 0.5),
+        "citation_rate": round(sum(1 for o in outcomes if o.citations) / len(outcomes), 3) if outcomes else None,
+        "figures_shown": sum(outcome.figures_shown for outcome in outcomes),
+        "errors_without_row": sum(1 for outcome in outcomes if outcome.error and not outcome.failed_row),
         # One per tool list (signed in or not); two runs compare only when these match.
         "prompt_fingerprints": sorted({outcome.prompt_fingerprint for outcome in outcomes} - {""}),
     }
@@ -388,9 +502,9 @@ def calibrate(labelled: List[dict], threshold: Optional[int] = None, client=None
     from apps.assistant import support
 
     if client is None:
-        from apps.assistant.llm import OllamaClient
+        from apps.assistant.llm import client as make_client
 
-        client = OllamaClient()
+        client = make_client()
 
     tuning, testing, skipped = [], [], 0
     for item in labelled:
@@ -432,3 +546,38 @@ def export_questions(limit: int) -> List[dict]:
         if len(cases) >= limit:
             break
     return cases
+
+
+def export_feedback(limit: int) -> List[dict]:
+    """Rated answers with the question before them (IP-030 Q13), for a person to anonymise into cases.
+
+    Printed to standard output only: the reason is a reader's free text and may hold personal data.
+    """
+    from apps.assistant.models import ChatMessage
+
+    rated = (
+        ChatMessage.objects.filter(role=ChatMessage.Role.ASSISTANT, feedback__isnull=False)
+        .exclude(chat__title__startswith="[evaluation]")
+        .order_by("-created_at")[:limit]
+    )
+    items = []
+    for answer in rated:
+        question = (
+            ChatMessage.objects.filter(
+                chat_id=answer.chat_id, role=ChatMessage.Role.USER, created_at__lt=answer.created_at
+            )
+            .order_by("-created_at")
+            .values_list("text", flat=True)
+            .first()
+        )
+        items.append(
+            {
+                "question": question or "",
+                "answer": answer.text,
+                "rating": (answer.feedback or {}).get("rating"),
+                "reason": (answer.feedback or {}).get("reason") or "",
+                "citations": [c.get("label") for c in answer.citations or []],
+                "prompt_fingerprint": answer.prompt_fingerprint,
+            }
+        )
+    return items

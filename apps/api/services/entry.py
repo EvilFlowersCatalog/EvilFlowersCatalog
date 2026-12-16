@@ -7,19 +7,19 @@ from operator import or_
 
 import hashlib
 
-import isbnlib
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from django.conf import settings
 from django.core.files import File
 from django.db import transaction
 from django.db.models import Q
 from django.utils.translation import gettext as _
-from isbnlib.registry import bibformatters
 
 from apps.api.forms.entries import EntryForm
 from apps.core.models import Catalog, User, Entry, Author, Category, Acquisition, Price, EntryAuthor
 from apps.core.models.entry import cover_bytes_hash
+from apps.core.services import isbn_metadata
 from apps.core.tasks import store_table_of_contents
+from apps.files.jobs import queue_ocr
 
 
 def build_thumbnail(source_image: Image.Image, size: tuple[int, int]) -> tuple[BytesIO, str]:
@@ -266,6 +266,8 @@ def attach_acquisition(entry: Entry, uploaded_file, *, mime: str, relation: str 
         extraction.queue(acquisition)
         # The outline (chapters) and page count shown in the entry detail.
         transaction.on_commit(lambda: store_table_of_contents.delay(str(entry.pk)))
+        # #146: scanned PDFs, when the entry asks for OCR (`evilflowers_ocr_enabled`).
+        queue_ocr(acquisition)
 
     return acquisition
 
@@ -278,21 +280,37 @@ class EntryService:
         self._catalog = catalog
         self._creator = creator
 
-    def populate(self, entry: Entry, form: EntryForm) -> Entry:
+    def populate(self, entry: Entry, form: EntryForm, *, import_mode: bool = False) -> Entry:
+        """Write a validated form into `entry`.
+
+        `import_mode` (IP-034 Q2, harvesting only): an equal title is not a conflict when the record carries an
+        ISBN or DOI, because imported editions and volumes share titles and differ by identifier and `edition`.
+        Equal ISBN or DOI still is. The librarian paths (REST, MCP) keep the title rule.
+        """
         form.populate(entry)
+        form.apply_withdrawn(entry)
 
         # Conflicts
         # TODO: this is suppose to be some kind of a setting
         identifiers = entry.identifiers or {}
-        conditions = [Q(title=entry.title)]
+        conditions = []
+        if not (import_mode and (identifiers.get("isbn") or identifiers.get("doi"))):
+            conditions.append(Q(title=entry.title))
         if identifiers.get("isbn"):
             conditions.append(Q(identifiers__isbn=identifiers.get("isbn")))
         if identifiers.get("doi"):
             conditions.append(Q(identifiers__doi=identifiers.get("doi")))
-        if Entry.objects.exclude(pk=entry.pk).filter(catalog=self._catalog).filter(reduce(or_, conditions)).exists():
+        if (
+            conditions
+            and Entry.objects.exclude(pk=entry.pk)
+            .filter(catalog=self._catalog)
+            .filter(reduce(or_, conditions))
+            .exists()
+        ):
             raise self.AlreadyExists()
 
-        # TODO: implement these meta downloaders for real
+        # #202: authors, publisher and year from the ISBN, once (while there is no citation), into empty fields only.
+        isbn_record = None
         if all(
             [
                 entry.citation is None,
@@ -300,9 +318,10 @@ class EntryService:
                 entry.read_config("evilflowers_metadata_fetch"),
             ]
         ):
-            metadata = isbnlib.meta(identifiers["isbn"])
-            if metadata:
-                entry.citation = bibformatters["bibtex"](metadata)
+            isbn_record = isbn_metadata.lookup(identifiers["isbn"])
+            if isbn_record is not None:
+                entry.citation = isbn_record.bibtex
+                isbn_metadata.fill_fields(entry, isbn_record)
 
         entry.save()
 
@@ -342,6 +361,7 @@ class EntryService:
                 extraction.queue(acquisition)
                 if acquisition.mime == Acquisition.AcquisitionMIME.PDF:
                     transaction.on_commit(lambda entry_id=str(entry.pk): store_table_of_contents.delay(entry_id))
+                    queue_ocr(acquisition)
 
             for price in record.get("prices", []):
                 Price.objects.create(
@@ -364,6 +384,10 @@ class EntryService:
             entry.authors.clear()
             for index, author in enumerate(form.cleaned_data.get("author_ids", [])):
                 EntryAuthor.objects.create(entry=entry, author=author, position=index)
+
+        if isbn_record is not None:
+            # After the form's authors: the record's are added only when the entry still has none.
+            isbn_metadata.fill_authors(entry, isbn_record)
 
         if "feeds" in form.cleaned_data:
             entry.feeds.clear()

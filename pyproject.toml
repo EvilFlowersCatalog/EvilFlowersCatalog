@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "evil_flowers_catalog"
-version = "0.15.0"
+version = "0.16.0"
 description = "Publication catalog compatible with OPDS"
 authors = ["Jakub Dubec <jakub.dubec@stuba.sk>"]
 
@@ -36,6 +36,10 @@ pgvector = "^0.4"
 # IP-019: the application code (spans, metrics, log trace ids) uses the API only,
 # which is a no-op without the SDK from the `otel` group. Same release train.
 opentelemetry-api = "1.45.2"
+jsonschema = "^4.26"
+pymarc = "^5.4.1"
+lxml = "^6.1.3"
+whitenoise = "^6.9"
 
 [tool.poetry.group.s3.dependencies]
 minio = "^7.2"
@@ -69,12 +73,22 @@ wheel = "*"
 [tool.poetry.group.dev.dependencies]
 black = "^26.1.0"
 datamodel-code-generator = { version = "^0.25.2", extras = ["http"] }
+django-stubs = {extras = ["compatible-mypy"], version = "^6.1.2"}
 
 
 [tool.poetry.group.kafka.dependencies]
 kafka-python = "^2.1.5"
 # Used only when the Kafka event executor is configured (IP-019).
 opentelemetry-instrumentation-kafka-python = "0.66b2"
+
+[tool.mypy]
+python_version = "3.12"
+plugins = ["mypy_django_plugin.main"]
+# Packages without type information (django-api-forms, django-filter, object-checker, ...).
+ignore_missing_imports = true
+
+[tool.django-stubs]
+django_settings_module = "evil_flowers_catalog.settings.development"
 
 [tool.black]
 line-length = 119

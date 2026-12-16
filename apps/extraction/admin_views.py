@@ -34,6 +34,7 @@ from apps.core.errors import DetailType, ProblemDetailException, ValidationExcep
 from apps.core.models import Acquisition, Entry
 from apps.core.views import SecuredView
 from apps.extraction import services
+from apps.extraction.batches import group_jobs
 from apps.extraction.models import ExtractionRun, ParagraphLink, Region, Sentence
 from apps.files.storage import get_storage
 from evil_flowers_catalog.celery import app
@@ -76,6 +77,10 @@ class RunStatsSerializer(Serializer):
     with_description: int = 0
     #: Distinct pages that hold at least one region.
     pages_with_regions: int = 0
+    #: Regions per decider band (#189); readers see neither `hidden` ones nor their search documents.
+    regions_kept: int = 0
+    regions_in_review: int = 0
+    regions_hidden: int = 0
     paragraphs: int = 0
     #: Paragraphs that carry an embedding (searchable, recommendable).
     paragraphs_embedded: int = 0
@@ -88,6 +93,24 @@ class RunStatsSerializer(Serializer):
     characters: int = 0
     #: The publication vector exists (recommendations, "similar publications").
     has_embedding: bool = False
+    #: Cross-references found in the text (IP-030 §4), resolved to a figure, table, equation or section, and
+    #: not resolved (the pattern list grows from these).
+    references_resolved: int = 0
+    references_unresolved: int = 0
+    #: Figures and tables searchable by meaning (IP-030 §3).
+    regions_embedded: int = 0
+
+
+class JobGroupSerializer(Serializer):
+    """The run's jobs of one kind (`figures:0001-0008`, `figures:0009-0016`, … → `figures`) (#150)."""
+
+    kind: str
+    total: int
+    done: int
+    pending: int
+    failed: int
+    #: `[first, last]` page of the pending batches (gaps included); None when none is pending or unbatched.
+    pending_pages: Optional[List[int]] = None
 
 
 class RunSerializer(Serializer):
@@ -96,7 +119,10 @@ class RunSerializer(Serializer):
     status: str
     is_active: bool
     page_count: Optional[int]
+    #: Every job by name. With per-batch dispatch these are hundreds: list `job_groups` instead.
     jobs: Dict[str, str]
+    #: The jobs grouped by kind with counts per status, sorted by kind (#150).
+    job_groups: List[JobGroupSerializer] = []
     provenance: dict
     error: Optional[str]
     storage_dir: str
@@ -175,6 +201,16 @@ class AdminRegionSerializer(Serializer):
     provenance: dict
     image_path: Optional[str]
     image_url: Optional[str]
+    #: The decider's answer (#189); null when no model judged the region. Readers never see `hide`.
+    band: Optional[str] = None
+    p: Optional[float] = None
+    score: Optional[float] = None
+    decision: Optional[str] = None
+    decider_model: Optional[str] = None
+    decision_signals: dict = {}
+    #: The region's run-independent address (#171), as in `evilflowers://entry/<id>/locator/<key>` (#201): labels
+    #: keyed by it survive a re-run, which mints new region ids. Null until the run's locators are minted.
+    locator_key: Optional[str] = None
 
 
 class AdminParagraphSerializer(Serializer):
@@ -207,6 +243,14 @@ def run_stats(run: ExtractionRun) -> RunStatsSerializer:
         with_printed_caption=Count("id", filter=Q(printed_caption__isnull=False) & ~Q(printed_caption="")),
         with_description=Count("id", filter=Q(description__isnull=False) & ~Q(description="")),
         pages_with_regions=Count("page", distinct=True),
+        regions_embedded=Count("id", filter=Q(embedding__isnull=False)),
+        regions_kept=Count("id", filter=Q(band=Region.Band.KEEP)),
+        regions_in_review=Count("id", filter=Q(band=Region.Band.REVIEW)),
+        regions_hidden=Count("id", filter=Q(band=Region.Band.HIDE)),
+    )
+    references = run.references.aggregate(
+        references_resolved=Count("id", filter=Q(region__isnull=False) | Q(target_paragraph__isnull=False)),
+        references_unresolved=Count("id", filter=Q(region__isnull=True) & Q(target_paragraph__isnull=True)),
     )
     paragraphs = run.paragraphs.aggregate(
         paragraphs=Count("id"),
@@ -220,6 +264,7 @@ def run_stats(run: ExtractionRun) -> RunStatsSerializer:
     characters = run.paragraphs.aggregate(total=Sum(Length("text")))["total"] or 0
     return RunStatsSerializer(
         **regions,
+        **references,
         **paragraphs,
         **links,
         sentences=Sentence.objects.filter(paragraph__run=run).count(),
@@ -324,6 +369,7 @@ class EntryExtractionView(SecuredView):
             serialized = []
             for run in runs:
                 item = RunSerializer.model_validate(run)
+                item.job_groups = [JobGroupSerializer(**group.as_dict()) for group in group_jobs(run.jobs)]
                 if run.started_at and run.finished_at:
                     item.duration = (run.finished_at - run.started_at).total_seconds()
                 # Counts are cheap enough for the few runs an acquisition keeps (the active one and
@@ -390,8 +436,12 @@ class EntryExtraction(EntryExtractionView):
         description=(
             "Queue the entry's PDFs (or one of them, `acquisition_id`) for extraction by the current pipeline "
             "version. A run that is done is left alone unless `force`; a failed run is retried; a run left "
-            "`queued` or `running` is sent again (services may have been down). Readers keep the active run "
-            "until the new one finishes. 409 when extraction is disabled on this catalog."
+            "`queued` or `running` is sent again (services may have been down). Every re-run here is a whole "
+            "run: the current version's run is reset and its results dropped at once, so if it was the active "
+            "run readers lose its figures and paragraphs until it finishes; an active run of an older version "
+            "is kept until the new one finishes. To redo only the steps of a failed run that did not finish, "
+            'apply `extraction.run` with `{"steps": [...]}` through `/api/v1/jobs` (#183). 409 when '
+            "extraction is disabled on this catalog."
         ),
         tags=["Extraction"],
         summary="Queue an entry for extraction",
@@ -444,7 +494,9 @@ class EntryExtractionRegions(EntryExtractionView):
         description=(
             "Every figure, table and equation of one run of the entry (default: the active run of any of its "
             "PDFs, else the latest run), in reading order, with bbox, captions, description, table markdown, "
-            "equation LaTeX, provenance and the crop. `kind` narrows to one kind."
+            "equation LaTeX, provenance and the crop. `kind` narrows to one kind. Every band is listed, `hide` "
+            "too (#189), with the decider's answer; `band` narrows to `keep`, `review`, `hide` or `none` "
+            "(no decision)."
         ),
         tags=["Extraction"],
         summary="List an entry's extracted regions",
@@ -461,6 +513,14 @@ class EntryExtractionRegions(EntryExtractionView):
             if kind not in Region.Kind.values:
                 raise ProblemDetailException(_("Unknown region kind"), status=HTTPStatus.BAD_REQUEST)
             regions = regions.filter(kind=kind)
+        band = request.GET.get("band")
+        if band:
+            if band == "none":
+                regions = regions.filter(band__isnull=True)
+            elif band in Region.Band.values:
+                regions = regions.filter(band=band)
+            else:
+                raise ProblemDetailException(_("Unknown band"), status=HTTPStatus.BAD_REQUEST)
 
         items = []
         for region in regions:
@@ -486,6 +546,13 @@ class EntryExtractionRegions(EntryExtractionView):
                     provenance=region.provenance or {},
                     image_path=region.image_path,
                     image_url=image_url,
+                    band=region.band,
+                    p=region.decision_p,
+                    score=region.decision_score,
+                    decision=region.decision,
+                    decider_model=region.decider_model,
+                    decision_signals=region.decision_signals or {},
+                    locator_key=region.locator_key,
                 ).model_dump(mode="json")
             )
         return SingleResponse(request, data={"run_id": str(run.pk), "items": items})

@@ -2,19 +2,19 @@ import base64
 import hashlib
 import ipaddress
 import logging
+import time
 import uuid
 from typing import Optional
-from collections import defaultdict
 from http import HTTPStatus
 from mimetypes import guess_extension
 
 from django.conf import settings
 from django.db.models import F
 from django.http import FileResponse
+from django.http.response import HttpResponseBase
 from django.urls import reverse
 from django.utils.cache import get_conditional_response
 from django.utils.http import http_date, quote_etag
-from django.utils.module_loading import import_string
 from django.utils.text import slugify
 from django.utils.translation import gettext as _
 from object_checker.base_object_checker import has_object_permission
@@ -22,15 +22,22 @@ from object_checker.base_object_checker import has_object_permission
 from apps import openapi
 from apps.api.response import SingleResponse, SeeOtherResponse
 from apps.core.errors import ProblemDetailException, DetailType, AuthorizationException
-from apps.core.fields.multirange import depack
-from apps.core.models import Acquisition, Entry, UserAcquisition, AnnotationItem, UserActivity
+from apps.core.models import Acquisition, Entry, UserAcquisition, UserActivity, ReadEvent
 from apps.core.modifiers import InvalidPage
 from apps.core.services.activity import ActivityService
+from apps.core.services.reads import ReadService
 from apps.core.views import SecuredView
-from apps.files import personalised
-from apps.files.ranges import is_continuation, ranged_file_response
+from apps.files import copies, personalised, revocation, signing
+from apps.files.ranges import (
+    Validators,
+    counts_as_open,
+    file_validators,
+    is_continuation,
+    ranged_file_response,
+)
 from apps.files.services import AcquisitionStorageError, AcquisitionStorageService
-from evil_flowers_catalog import domain_metrics
+from apps.openapi.types import ParameterLocation
+from evil_flowers_catalog import domain_metrics, tracing
 
 logger = logging.getLogger(__name__)
 
@@ -55,18 +62,23 @@ def _get_client_ip(request) -> str:
     return request.META.get("REMOTE_ADDR")
 
 
-def _check_ip_block(request, entry: Entry):
-    if not entry.read_config("evilflowers_ip_block"):
-        return
-
+def _ip_allowed(request) -> bool:
+    """Whether the client's address is inside `EVILFLOWERS_ALLOWED_IP_RANGES` (all are, without the setting)."""
     allowed_ranges = settings.EVILFLOWERS_ALLOWED_IP_RANGES
     if allowed_ranges is None:
-        return
-
+        return True
     client_ip = ipaddress.ip_address(_get_client_ip(request))
-    for cidr in allowed_ranges:
-        if client_ip in ipaddress.ip_network(cidr, strict=False):
-            return
+    return any(client_ip in ipaddress.ip_network(cidr, strict=False) for cidr in allowed_ranges)
+
+
+def _content_storage():
+    """The storage acquisitions' files (and their personalised copies) live in, without loading a row."""
+    return Acquisition._meta.get_field("content").storage
+
+
+def _check_ip_block(request, entry: Entry):
+    if not entry.read_config("evilflowers_ip_block") or _ip_allowed(request):
+        return
 
     raise ProblemDetailException(
         _("Access denied"),
@@ -75,8 +87,30 @@ def _check_ip_block(request, entry: Entry):
     )
 
 
+def check_user_acquisition_access(request, user_acquisition: UserAcquisition) -> None:
+    """What every reader of a copy is checked for: the download, its extraction views and the assistant.
+
+    - An expired grant (#215), of any type, shared included: 410 with its own problem type, so a client can tell
+      "ask for a new grant" from "forbidden".
+    - A personal grant opens only for its owner.
+    - The entry's IP block.
+    """
+    if user_acquisition.is_expired:
+        raise ProblemDetailException(
+            _("This access has expired"),
+            status=HTTPStatus.GONE,
+            detail_type=DetailType.USER_ACQUISITION_EXPIRED,
+            detail=_("Request the publication again to get a new access."),
+        )
+    if user_acquisition.type == UserAcquisition.UserAcquisitionType.PERSONAL:
+        if not has_object_permission("check_user_acquisition_read", request.user, user_acquisition):
+            raise AuthorizationException(request)
+    _check_ip_block(request, user_acquisition.acquisition.entry)
+
+
 class AcquisitionDownload(SecuredView):
     @openapi.metadata(description="Download Acquisition content", tags=["Files"])
+    @openapi.response(HTTPStatus.OK, "The file, from local storage (external storage answers 303 instead)")
     def get(self, request, acquisition_id: uuid.UUID):
         try:
             acquisition = Acquisition.objects.get(pk=acquisition_id)
@@ -102,38 +136,17 @@ class AcquisitionDownload(SecuredView):
             raise ProblemDetailException(_("Acquisition file not found"), status=HTTPStatus.NOT_FOUND)
 
         if request.user.is_authenticated and settings.EVILFLOWERS_ENFORCE_USER_ACQUISITIONS:
-            if settings.EVILFLOWERS_USER_ACQUISITION_MODE == "single":
-                user_acquisition = UserAcquisition.objects.filter(
-                    acquisition=acquisition,
-                    user=request.user,
-                    type=UserAcquisition.UserAcquisitionType.PERSONAL,
-                ).first()
-
-                if not user_acquisition:
-                    user_acquisition = UserAcquisition.objects.create(
-                        acquisition=acquisition,
-                        user=request.user,
-                        type=UserAcquisition.UserAcquisitionType.PERSONAL,
-                    )
-            else:
-                # A ranged reader re-requests the same download many times; only its first request opens a copy.
-                user_acquisition = None
-                if is_continuation(request):
-                    user_acquisition = (
-                        UserAcquisition.objects.filter(
-                            acquisition=acquisition,
-                            user=request.user,
-                            type=UserAcquisition.UserAcquisitionType.PERSONAL,
-                        )
-                        .order_by("-created_at")
-                        .first()
-                    )
-                if user_acquisition is None:
-                    user_acquisition = UserAcquisition.objects.create(
-                        acquisition=acquisition,
-                        user=request.user,
-                        type=UserAcquisition.UserAcquisitionType.PERSONAL,
-                    )
+            # IP-036: the reader's live whole-book grant, or a new one (#215: never an expired one).
+            user_acquisition = UserAcquisition.objects.equivalent(
+                request.user, acquisition, UserAcquisition.UserAcquisitionType.PERSONAL, None
+            ).first()
+            if user_acquisition is None:
+                user_acquisition = UserAcquisition(
+                    acquisition=acquisition, user=request.user, type=UserAcquisition.UserAcquisitionType.PERSONAL
+                )
+                # Redirected to its download at once: that GET renders the copy, a pre-render would only race it.
+                user_acquisition._skip_prerender = True
+                user_acquisition.save()
 
             params = request.GET.copy()
 
@@ -146,7 +159,8 @@ class AcquisitionDownload(SecuredView):
                 + params.urlencode()
             )
 
-        if not is_continuation(request):
+        counted = counts_as_open(request)
+        if counted:
             # Atomic popularity increment (IP-010 M8 pattern).
             Entry.objects.filter(pk=acquisition.entry_id).update(popularity=F("popularity") + 1)
 
@@ -155,6 +169,10 @@ class AcquisitionDownload(SecuredView):
                 acquisition.entry,
                 UserActivity.ActivityAction.ENTRY_DOWNLOADED,
                 {"acquisition_id": str(acquisition.pk), "mime": acquisition.mime, "via": "acquisition"},
+            )
+            # #194: anonymous open-access downloads count too; only the served path, never the 303 above.
+            ReadService.record(
+                acquisition.entry, ReadEvent.Via.ACQUISITION, scope=f"acquisition:{acquisition.pk}", request=request
             )
 
         if request.GET.get("format", None) == "base64":
@@ -173,48 +191,251 @@ class AcquisitionDownload(SecuredView):
             raise ProblemDetailException(_("Acquisition file not found"), status=HTTPStatus.NOT_FOUND) from exc
 
         response["Cache-Control"] = settings.EVILFLOWERS_FILES_CACHE_CONTROL_PRIVATE
-        if not is_continuation(request):
+        if counted:
             domain_metrics.record_acquisition_served(acquisition.mime, "acquisition", "file")
         return response
 
 
+#: Query parameters that authenticate a request but do not change what it serves.
+_CREDENTIAL_PARAMS = frozenset({"exp", "sig", "access_token"})
+
+
+def _load_user_acquisition(user_acquisition_id) -> UserAcquisition:
+    try:
+        return UserAcquisition.objects.select_related("acquisition", "acquisition__entry", "user").get(
+            pk=user_acquisition_id
+        )
+    except UserAcquisition.DoesNotExist:
+        raise ProblemDetailException(
+            _("User acquisition not found"),
+            status=HTTPStatus.NOT_FOUND,
+            detail_type=DetailType.NOT_FOUND,
+        )
+
+
 class UserAcquisitionDownload(SecuredView):
-    @openapi.metadata(description="Download UserAcquisition content", tags=["Files"])
-    def get(self, request, user_acquisition_id: uuid.UUID):
-        try:
-            user_acquisition = UserAcquisition.objects.select_related("acquisition", "acquisition__entry").get(
-                pk=user_acquisition_id
-            )
-        except UserAcquisition.DoesNotExist:
+    """A reader's copy of one acquisition, served in byte ranges (#70, #214).
+
+    A reading session is one GET without `Range` (counted) followed by ranges (never counted). The first
+    request resolves the copy and pins it (`personalised.pin`); every range after it is a cache lookup,
+    the access checks and the bytes.
+    """
+
+    def _authenticate(self, request):
+        # A signed URL (`stream_url`, #214) stands in for the owner's credential: pdf.js repeats one URL
+        # for every range, long after a bearer token may have expired. Resolved here, before the rate limit,
+        # so a reading session counts against its reader and not against the campus NAT address.
+        if "sig" in request.GET:
+            return self._signed_owner(request)
+        return super()._authenticate(request)
+
+    def _signed_owner(self, request):
+        user_acquisition_id = self.kwargs["user_acquisition_id"]
+        if not signing.verify(user_acquisition_id, request.GET.get("exp"), request.GET.get("sig")):
             raise ProblemDetailException(
-                _("User acquisition not found"),
-                status=HTTPStatus.NOT_FOUND,
-                detail_type=DetailType.NOT_FOUND,
+                _("This download link has expired or is not valid."),
+                status=HTTPStatus.FORBIDDEN,
+                detail_type=DetailType.FORBIDDEN,
             )
+        user_acquisition = _load_user_acquisition(user_acquisition_id)
+        if not user_acquisition.user.is_active:
+            raise ProblemDetailException(
+                _("This download link has expired or is not valid."),
+                status=HTTPStatus.FORBIDDEN,
+                detail_type=DetailType.FORBIDDEN,
+            )
+        self._user_acquisition = user_acquisition
+        request.auth_method = "signed_url"
+        return user_acquisition.user
 
-        if user_acquisition.type == UserAcquisition.UserAcquisitionType.PERSONAL:
-            if not has_object_permission("check_user_acquisition_read", request.user, user_acquisition):
-                raise AuthorizationException(request)
+    @staticmethod
+    def _variant(request) -> str:
+        """What, besides the user acquisition, decides the bytes: the query without its credentials."""
+        return "&".join(
+            f"{key}={value}"
+            for key, values in sorted(request.GET.lists())
+            if key not in _CREDENTIAL_PARAMS
+            for value in values
+        )
 
-        _check_ip_block(request, user_acquisition.acquisition.entry)
+    def dispatch(self, request, *args, **kwargs):
+        # IP-036 Phase 3: a signed-URL range of a pinned session never reaches the database, the rate limit or the
+        # authentication backends; anything the fast path cannot vouch for takes the full path below.
+        response = self._fast_range(request, kwargs.get("user_acquisition_id"))
+        if response is not None:
+            return response
+        return super().dispatch(request, *args, **kwargs)
 
-        modified = user_acquisition.acquisition.mime in settings.EVILFLOWERS_MODIFIERS
-        # A ranged reader re-requests the same download many times; only its first request counts.
-        counted = not is_continuation(request)
+    def _fast_range(self, request, user_acquisition_id) -> Optional[HttpResponseBase]:
+        """Serve a range from the owner's pin, or None for the full path.
+
+        Preconditions (all, else None): the setting; `GET` with `Range` or `HEAD`; a valid signed URL (bearer tokens
+        keep the full path, IP-036 Q5); not base64; a pin with access facts; its three revocation tokens current;
+        the grant not expired; the IP block passed. A refusal is left to the full path, which answers it with the
+        same checks and messages as every other request.
+        """
+        if not settings.EVILFLOWERS_FILES_RANGE_FAST_PATH or user_acquisition_id is None:
+            return None
+        if request.method == "GET":
+            if not is_continuation(request):
+                return None
+        elif request.method != "HEAD":
+            return None
+        if "sig" not in request.GET or request.GET.get("format") == "base64":
+            return None
+        if not signing.verify(user_acquisition_id, request.GET.get("exp"), request.GET.get("sig")):
+            return None
+        served = personalised.pinned(user_acquisition_id, self._variant(request))
+        facts = (served or {}).get("access")
+        if facts is None:
+            return None
+        if not revocation.matches(facts["tokens"], self._access_subjects(user_acquisition_id, facts)):
+            return None
+        if facts["expire_at"] is not None and facts["expire_at"] <= time.time():
+            return None
+        if facts["ip_block"] and not _ip_allowed(request):
+            return None
+
+        response = ranged_file_response(
+            request,
+            _content_storage(),
+            served["name"],
+            content_type=served["mime"],
+            filename=served["filename"],
+            as_attachment=True,
+            validators=Validators(size=served["size"], etag=served["etag"], last_modified=served["last_modified"]),
+        )
+        response["Cache-Control"] = settings.EVILFLOWERS_FILES_CACHE_CONTROL_PRIVATE
+        tracing.set_attributes({"evilflowers.files.fast_path": True})
+        return response
+
+    @staticmethod
+    def _access_subjects(user_acquisition_id, facts: dict) -> dict:
+        return {
+            "grant": (revocation.GRANT, str(user_acquisition_id)),
+            "user": (revocation.USER, facts["owner_id"]),
+            "entry": (revocation.ENTRY, facts["entry_id"]),
+        }
+
+    def _access_current(self, served: dict, user_acquisition: UserAcquisition) -> bool:
+        facts = served.get("access")
+        if facts is None:
+            return False
+        return revocation.matches(facts["tokens"], self._access_subjects(user_acquisition.pk, facts))
+
+    @staticmethod
+    def _access_facts(user_acquisition: UserAcquisition) -> Optional[dict]:
+        """What the fast path checks instead of the database, with the revocation tokens to trust it by.
+
+        Tokens are read (or minted) first and the facts re-read after: a revocation that commits in between changes
+        a token, so the pin is stale at once (IP-036, no race). None when the facts moved meanwhile.
+        """
+        entry = user_acquisition.acquisition.entry
+        subjects = {
+            "grant": (revocation.GRANT, str(user_acquisition.pk)),
+            "user": (revocation.USER, str(user_acquisition.user_id)),
+            "entry": (revocation.ENTRY, str(entry.pk)),
+        }
+        minted = revocation.mint(subjects.values())
+        if len(minted) != len(subjects):
+            return None
+        now = (
+            UserAcquisition.objects.filter(pk=user_acquisition.pk)
+            .values("expire_at", "type", "user_id", "user__is_active", "acquisition__entry__config")
+            .first()
+        )
+        seen = {
+            "expire_at": user_acquisition.expire_at,
+            "type": user_acquisition.type,
+            "user_id": user_acquisition.user_id,
+            "user__is_active": user_acquisition.user.is_active,
+            "acquisition__entry__config": entry.config,
+        }
+        if now != seen:
+            return None
+        return {
+            "owner_id": str(user_acquisition.user_id),
+            "entry_id": str(entry.pk),
+            "expire_at": user_acquisition.expire_at.timestamp() if user_acquisition.expire_at else None,
+            "ip_block": bool(entry.read_config("evilflowers_ip_block")),
+            "tokens": {name: minted[subject] for name, subject in subjects.items()},
+        }
+
+    @openapi.metadata(
+        description="Download UserAcquisition content. Honours a single `Range` and its `If-Range`; "
+        "`stream_url` of the user acquisition carries `exp` and `sig` instead of an `Authorization` header.",
+        tags=["Files"],
+    )
+    @openapi.parameter(
+        name="exp",
+        param_type=int,
+        location=ParameterLocation.QUERY,
+        description="Expiry of a signed URL (Unix seconds), from `stream_url`",
+        required=False,
+    )
+    @openapi.parameter(
+        name="sig",
+        param_type=str,
+        location=ParameterLocation.QUERY,
+        description="Signature of a signed URL, from `stream_url`",
+        required=False,
+    )
+    @openapi.response(HTTPStatus.OK, "The whole file")
+    @openapi.response(HTTPStatus.PARTIAL_CONTENT, "The requested byte range")
+    @openapi.response(HTTPStatus.FORBIDDEN, "No access, or the signed URL has expired")
+    @openapi.response(HTTPStatus.GONE, "The user acquisition has expired (`/user-acquisition-expired`)")
+    @openapi.response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE, "The range starts past the end of the file")
+    def get(self, request, user_acquisition_id: uuid.UUID):
+        user_acquisition = getattr(self, "_user_acquisition", None) or _load_user_acquisition(user_acquisition_id)
+
+        # Before the pin, the render and the counting: an expired grant gets no byte (#215).
+        check_user_acquisition_access(request, user_acquisition)
+
+        modified = copies.is_modified(user_acquisition)
+        # A ranged reader re-requests the same download many times; only its GET without `Range` counts (#214).
+        counted = counts_as_open(request)
+        mime = user_acquisition.acquisition.mime
+        as_base64 = request.GET.get("format", None) == "base64"
+        # An anonymous copy carries a random id and base64 is never ranged: those are never pinned.
+        pinnable = not request.user.is_anonymous and not as_base64
+        variant = self._variant(request) if pinnable else ""
+        # The owner's sessions are pinned by grant and query only (the fast path's key); another reader of a
+        # shared grant has pins of their own (IP-036).
+        pin_reader = None if not pinnable or request.user.pk == user_acquisition.user_id else request.user.pk
+
+        if pinnable and not counted:
+            served = personalised.pinned(user_acquisition.pk, variant, pin_reader)
+            if served is not None and pin_reader is None and not self._access_current(served, user_acquisition):
+                # A token went missing or moved (eviction, a revocation of something that did not change this
+                # grant's facts): re-pin with fresh facts, so the session's next ranges are fast again.
+                access = self._access_facts(user_acquisition)
+                if access is not None:
+                    personalised.pin(user_acquisition.pk, variant, {**served, "access": access}, pin_reader)
+            if served is not None:
+                response = ranged_file_response(
+                    request,
+                    user_acquisition.acquisition.content.storage,
+                    served["name"],
+                    content_type=served["mime"],
+                    filename=served["filename"],
+                    as_attachment=True,
+                    validators=Validators(
+                        size=served["size"], etag=served["etag"], last_modified=served["last_modified"]
+                    ),
+                )
+                response["Cache-Control"] = settings.EVILFLOWERS_FILES_CACHE_CONTROL_PRIVATE
+                return response
 
         if counted:
-            user_acquisition.acquisition.entry.popularity = user_acquisition.acquisition.entry.popularity + 1
-            user_acquisition.acquisition.entry.save()
-
-            ActivityService.record(
-                request.user,
+            # One column, not `entry.save()`: a save rewrote the whole row and its search vector
+            # (150 ms on KU) and touched the catalog, its feeds and the OAI record on every open (#214).
+            Entry.objects.filter(pk=user_acquisition.acquisition.entry_id).update(popularity=F("popularity") + 1)
+            # #194: scoped by the acquisition, not this user acquisition: the portal creates one per open.
+            ReadService.record(
                 user_acquisition.acquisition.entry,
-                UserActivity.ActivityAction.ENTRY_DOWNLOADED,
-                {
-                    "acquisition_id": str(user_acquisition.acquisition_id),
-                    "mime": user_acquisition.acquisition.mime,
-                    "via": "user_acquisition",
-                },
+                ReadEvent.Via.USER_ACQUISITION,
+                scope=f"acquisition:{user_acquisition.acquisition_id}",
+                request=request,
             )
 
         sanitized_filename = (
@@ -223,49 +444,25 @@ class UserAcquisitionDownload(SecuredView):
         )
 
         stored_copy = None
+        copy_id = None
         if modified:
-            context = {
-                "id": str(uuid.uuid4()) if request.user.is_anonymous else str(user_acquisition.id),
-                "user_id": str(user_acquisition.user_id),
-                "title": user_acquisition.acquisition.entry.title,
-                "username": user_acquisition.user.username,
-                "authors": ", ".join([a.full_name for a in user_acquisition.acquisition.entry.authors.all()]),
-                "language": (
-                    user_acquisition.acquisition.entry.language.alpha2
-                    if user_acquisition.acquisition.entry.language
-                    else None
-                ),
-            }
-            modifier = import_string(settings.EVILFLOWERS_MODIFIERS[user_acquisition.acquisition.mime])(
-                context=context,
-                pages=depack(user_acquisition.range) if user_acquisition.range else None,
-            )
-
-            annotation_map = defaultdict(list)
-            if request.GET.get("annotations", None) == "true":
-                annotation_items = AnnotationItem.objects.filter(annotation__user_acquisition=user_acquisition).values(
-                    "page", "content"
-                )
-                for item in annotation_items:
-                    annotation_map[item["page"]].append(item["content"])
-                annotation_map = dict(annotation_map)
-
-            page = request.GET.get("page", None)
-            annotation_map = dict(annotation_map)
-
-            def render():
-                return modifier.generate(user_acquisition.acquisition.content, page, annotation_map=annotation_map)
-
             source_storage = user_acquisition.acquisition.content.storage
             try:
+                # Whose copy, under which name and with which watermark: `copies` (IP-036 reader scope).
                 # Rendered once and stored, so every byte range of this download is cut from the same copy (#70).
                 # An anonymous copy carries a random id and base64 is never ranged: those are rendered per request.
-                if not request.user.is_anonymous and request.GET.get("format", None) != "base64":
-                    if _stored_size(user_acquisition.acquisition.content):
-                        stored_copy = personalised.copy_name(user_acquisition, context, page, annotation_map)
-                        if not personalised.ensure_copy(source_storage, stored_copy, render):
-                            stored_copy = None
-                content = None if stored_copy else render()
+                copy = copies.prepare(
+                    user_acquisition,
+                    request.user,
+                    page=request.GET.get("page", None),
+                    annotations=request.GET.get("annotations", None) == "true",
+                )
+                copy_id = copy.copy_id
+                if pinnable and copy.name and _stored_size(user_acquisition.acquisition.content):
+                    stored_copy = copy.name
+                    if not copy.ensure():
+                        stored_copy = None
+                content = None if stored_copy else copy.render()
             except InvalidPage:
                 raise ProblemDetailException(_("Page not found"), status=HTTPStatus.NOT_FOUND)
             except Exception as exc:
@@ -276,36 +473,69 @@ class UserAcquisitionDownload(SecuredView):
                 ) from exc
         else:
             content = user_acquisition.acquisition.content
-            if not _stored_size(content):
+            stored_size = _stored_size(content)
+            if not stored_size:
                 raise ProblemDetailException(_("Acquisition file not found"), status=HTTPStatus.NOT_FOUND)
 
-        mime = user_acquisition.acquisition.mime
-        if request.GET.get("format", None) == "base64":
+        if counted:
+            # The copy id maps a leaked reader-scoped copy (its watermark prints the id) back to this grant and open.
+            ActivityService.record(
+                request.user,
+                user_acquisition.acquisition.entry,
+                UserActivity.ActivityAction.ENTRY_DOWNLOADED,
+                {
+                    "acquisition_id": str(user_acquisition.acquisition_id),
+                    "user_acquisition_id": str(user_acquisition.pk),
+                    "copy_id": copy_id,
+                    "mime": user_acquisition.acquisition.mime,
+                    "via": "user_acquisition",
+                },
+            )
+
+        if as_base64:
             response = SingleResponse(request, data={"data": base64.b64encode(content.read()).decode()})
             domain_metrics.record_acquisition_served(mime, "user_acquisition", "base64")
             return response
 
         if stored_copy:
-            response = ranged_file_response(
-                request,
-                source_storage,
-                stored_copy,
-                content_type=mime or None,
-                filename=sanitized_filename,
-                as_attachment=True,
-            )
+            # The copy's name is a digest of its inputs, not of its bytes: a copy evicted and rendered again
+            # under the same name differs (`generated_at`). The ETag hashes name, size and mtime (µs), so a
+            # client never stitches ranges of two renders.
+            validators = file_validators(source_storage, stored_copy)
+            served_name = stored_copy
         elif modified:
             # A copy rendered for this request alone: no Accept-Ranges, the next render would differ.
+            validators = served_name = None
+        else:
+            validators = file_validators(content.storage, content.name, size=stored_size)
+            served_name = content.name
+
+        if served_name is None:
             response = FileResponse(content, as_attachment=True, filename=sanitized_filename)
         else:
             response = ranged_file_response(
                 request,
-                content.storage,
-                content.name,
+                source_storage if stored_copy else content.storage,
+                served_name,
                 content_type=mime or None,
                 filename=sanitized_filename,
                 as_attachment=True,
+                validators=validators,
             )
+            if pinnable:
+                served = {
+                    "name": served_name,
+                    "copy": bool(stored_copy),
+                    "mime": mime or None,
+                    "filename": sanitized_filename,
+                    **validators.as_dict(),
+                }
+                if pin_reader is None:
+                    # The owner's session: what the signed-URL fast path needs to serve ranges without the database.
+                    access = self._access_facts(user_acquisition)
+                    if access is not None:
+                        served["access"] = access
+                personalised.pin(user_acquisition.pk, variant, served, pin_reader)
         response["Cache-Control"] = settings.EVILFLOWERS_FILES_CACHE_CONTROL_PRIVATE
         if counted:
             domain_metrics.record_acquisition_served(mime, "user_acquisition", "file")
@@ -367,7 +597,15 @@ def _cover_response(request, entry: Entry, file, content_hash: Optional[str], co
     if response is None:
         if not file.storage.exists(file.name):
             raise ProblemDetailException(_("Entry image file not found"), status=HTTPStatus.NOT_FOUND)
-        response = ranged_file_response(request, file.storage, file.name, content_type=content_type, filename=filename)
+        # The cover's own ETag, so an `If-Range` is compared with the validator the client was given (#214).
+        response = ranged_file_response(
+            request,
+            file.storage,
+            file.name,
+            content_type=content_type,
+            filename=filename,
+            validators=Validators(size=file.storage.size(file.name), etag=etag, last_modified=last_modified),
+        )
     response["ETag"] = etag
     if last_modified is not None:
         response["Last-Modified"] = http_date(last_modified)
@@ -383,6 +621,9 @@ class EntryImageDownload(SecuredView):
     rate_limited = False
 
     @openapi.metadata(description="Download Entry cover image", tags=["Files"])
+    @openapi.response(HTTPStatus.OK, "The cover image")
+    @openapi.response(HTTPStatus.NOT_MODIFIED, "Unchanged since the `ETag` sent in `If-None-Match`")
+    @openapi.response(HTTPStatus.NOT_FOUND, "No such entry, or it has no cover")
     def get(self, request, entry_id: uuid.UUID):
         entry = _cover_entry(entry_id, "image", _("Entry image not found"))
         sanitized_filename = f"{slugify(entry.title.lower())}{guess_extension(entry.image_mime or '') or ''}"
@@ -395,6 +636,9 @@ class EntryThumbnailDownload(SecuredView):
     rate_limited = False
 
     @openapi.metadata(description="Download Entry thumbnail", tags=["Files"])
+    @openapi.response(HTTPStatus.OK, "The thumbnail")
+    @openapi.response(HTTPStatus.NOT_MODIFIED, "Unchanged since the `ETag` sent in `If-None-Match`")
+    @openapi.response(HTTPStatus.NOT_FOUND, "No such entry, or it has no thumbnail")
     def get(self, request, entry_id: uuid.UUID):
         entry = _cover_entry(entry_id, "thumbnail", _("Entry thumbnail not found"))
 

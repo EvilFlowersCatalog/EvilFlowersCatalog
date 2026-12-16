@@ -157,6 +157,8 @@ class EntrySerializer:
         thumbnail_url: Optional[str] = Field(serialization_alias="thumbnail", default=None, validate_default=True)
         config: Optional[dict]
         citation: Optional[str]
+        # #177: licence and TDM reservation.
+        rights: Optional[dict] = None
         touched_at: datetime
         created_at: datetime
         updated_at: datetime
@@ -252,6 +254,10 @@ class EntrySerializer:
         publisher: Optional[str]
         content: Optional[str]
         identifiers: Optional[Dict]
+        # IP-034: where the entry came from, its edition, and whether it is withdrawn (hidden, not borrowable).
+        origin: str = "elvira"
+        edition: Optional[str] = None
+        withdrawn_at: Optional[datetime] = None
 
         # Issue #50 (partial — ratings/reviews tracked separately in #57)
         page_count: Optional[int] = None

@@ -56,6 +56,17 @@ def describe(name: str, arguments: dict) -> dict:
         page = _int(arguments.get("page"))
         if page is not None:
             detail["pages"] = [page]
+    elif name in ("follow", "annotate_figure"):
+        # "Followed E3 · next"; "Marked F2"
+        for key in ("label", "relation"):
+            value = _text(arguments.get(key))
+            if value:
+                detail[key] = value
+    elif name == "study":
+        for key in ("mode", "section"):
+            value = _text(arguments.get(key))
+            if value:
+                detail[key] = value
     return detail
 
 
@@ -155,8 +166,28 @@ def summarize(
         result = json.loads(text) if text else None
     except (TypeError, ValueError):
         result = None
+    if name == "show_figures":
+        return _shown_figures(summary, result if isinstance(result, dict) else None)
     if isinstance(result, dict) and result.get("error"):
         summary["error"] = True
+        return summary
+
+    if name == "read_pdf_page" and isinstance(payload, dict) and "pages" in payload:
+        # Pages read: the log shows the pages, from the result text, in both kinds of chat.
+        payload = None
+    if isinstance(payload, dict) and ("passages" in payload or "figures" in payload or "paragraphs" in payload):
+        # IP-030 tools (gather_evidence, follow, study, the bound chat's searches): labelled passages and figures.
+        units = (payload.get("passages") or []) + (payload.get("paragraphs") or []) + (payload.get("figures") or [])
+        # `follow` with `cited_by` / `cites` finds publications, not passages (#186).
+        summary["count"] = len(units) or (len(payload.get("publications") or []) if payload.get("relation") else 0)
+        records = [_entry(item.get("id"), item.get("title")) for item in payload.get("publications") or []]
+        records += [_entry(unit.get("entry_id"), unit.get("title")) for unit in units]
+        entries = _entries(records)
+        if entries:
+            summary["entries"] = entries[:MAX_ENTRIES]
+        labels = [unit["label"] for unit in units if unit.get("label")]
+        if labels:
+            summary["labels"] = labels
         return summary
 
     if isinstance(payload, dict):
@@ -185,4 +216,16 @@ def summarize(
         summary["count"] = 1
     elif "annotation_id" in result:
         summary["count"] = 1
+    return summary
+
+
+def _shown_figures(summary: dict, result) -> dict:
+    """ "Showed figures · 3" (#185); the labels let the log point at the gallery. Some labels refused is not an
+    error while others were shown."""
+    shown = [label for label in (result or {}).get("shown") or [] if isinstance(label, str)]
+    summary["count"] = len(shown)
+    if shown:
+        summary["labels"] = shown
+    elif isinstance(result, dict) and result.get("error"):
+        summary["error"] = True
     return summary

@@ -15,20 +15,25 @@ from django.conf import settings
 from django.http import StreamingHttpResponse
 from django.utils import timezone
 from django.utils.translation import gettext as _
-from object_checker.base_object_checker import has_object_permission
 
 from apps import openapi
 from apps.api.response import Ordering, PaginationResponse, SingleResponse
 from apps.assistant import explain, services, turn
-from apps.assistant.forms import ChatForm, ExplainForm, HighlightForm, MessageForm
+from apps.assistant.forms import ChatForm, ExplainForm, FeedbackForm, HighlightForm, MessageForm
 from apps.assistant.llm import LLMUnavailable
-from apps.assistant.models import Chat
+from apps.assistant.models import Chat, ChatMessage
 from apps.assistant.pdf import DocumentUnavailable, ReaderDocument, open_access_document
-from apps.assistant.serializers import AgentAnnotationSerializer, ChatSerializer, ExplanationSerializer
+from apps.assistant.serializers import (
+    AgentAnnotationSerializer,
+    ChatMessageSerializer,
+    ChatSerializer,
+    ExplanationSerializer,
+)
+from apps.content import access
 from apps.core.errors import AuthorizationException, ProblemDetailException, UnauthorizedException, ValidationException
 from apps.core.models import Annotation, UserAcquisition
 from apps.core.views import SecuredView
-from apps.files.views import _check_ip_block
+from apps.files.views import check_user_acquisition_access
 from evil_flowers_catalog import telemetry
 
 
@@ -61,26 +66,26 @@ class AssistantView(SecuredView):
 
         The model reads exactly what the reader is allowed to open, and nothing more.
         """
-        if user_acquisition.type == UserAcquisition.UserAcquisitionType.PERSONAL:
-            if not has_object_permission("check_user_acquisition_read", request.user, user_acquisition):
-                raise AuthorizationException(request)
-        _check_ip_block(request, user_acquisition.acquisition.entry)
+        check_user_acquisition_access(request, user_acquisition)
         return user_acquisition
 
     def _chat_document(self, request, chat: Chat, entry=None) -> Optional[ReaderDocument]:
         """The publication the model may read this turn, or None.
 
         `entry` is the publication attached to this message, else the chat's.
-        Entries lent through Readium LCP are never read: the model is told to
-        send the reader to borrow them (`services.entry_note`). Otherwise the
+        Entries the content gate holds back for Readium LCP (`parity`: always)
+        are not read: the model is told to send the reader to borrow them
+        (`services.entry_note`). Otherwise the
         reader's copy the chat is bound to (opened in the viewer), or the
         entry's open-access PDF. Anything that is not readable — no PDF, an
         expired copy, an IP block — turns the reading tools off; the
         conversation itself continues.
         """
         entry = entry or chat.entry
-        if entry is not None and entry.read_config("readium_enabled"):
-            return None
+        if entry is not None:
+            decision = access.decide(request, entry, surface=access.Surface.ASSISTANT, visible=True)
+            if decision.reason == access.Reason.LCP and not decision.allows(access.Tier.FULL):
+                return None
         try:
             copy = chat.user_acquisition
             if copy is not None and (entry is None or copy.acquisition.entry_id == entry.pk):
@@ -98,6 +103,23 @@ class AssistantView(SecuredView):
             _("Assistant access is blocked"),
             status=HTTPStatus.FORBIDDEN,
             detail=error.reason or None,
+        )
+
+    @staticmethod
+    def _quota(error: services.QuotaExceeded) -> ProblemDetailException:
+        retry_after = max(int((error.reset_at - timezone.localtime()).total_seconds()), 1)
+        if error.unit == "seconds":
+            detail = _("Used %(used)d of %(limit)d seconds of assistant time today.") % {
+                "used": error.used,
+                "limit": error.limit,
+            }
+        else:
+            detail = _("Used %(used)d of %(limit)d messages today.") % {"used": error.used, "limit": error.limit}
+        return ProblemDetailException(
+            _("Daily assistant limit exceeded"),
+            status=HTTPStatus.TOO_MANY_REQUESTS,
+            detail=detail,
+            extra_headers=(("Retry-After", str(retry_after)),),
         )
 
 
@@ -222,13 +244,22 @@ class ChatMessages(AssistantView):
     @openapi.metadata(
         description=(
             "Send a message and receive the assistant's answer as a Server-Sent Events stream "
-            "(`text/event-stream`). Event names are `chunk` (a fragment of the answer as it is "
-            "generated), `message` (a completed answer), `entries` (publication ids the assistant "
-            "wants rendered as cards), `pages` (viewer pages the answer was drawn from), `error`, and "
-            "`done`. Pass `contexts` (what the reader attached in the viewer), `page` (the viewer page "
-            "they are on) and `user_acquisition_id` (their copy, which lets the assistant read it and "
-            "cite pages as `[[page:N]]`); all are stored on the message and returned with the chat. Responds 429 when the caller's daily "
-            "allowance is spent and 403 when their assistant access is blocked."
+            "(`text/event-stream`). Events: `status`, `activity`, `evidence` (sources gathered before the "
+            "first round), `chunk` (a fragment of the answer), `citation` (a label such as `[E3]` or `[F2]` "
+            "when it first appears, resolved to page, paragraph box and sentence quads, or figure crop), "
+            "`message`, `citations` (all cited and unknown labels; shown figures too), `entries` (publication cards), "
+            '`figures` (`{labels: ["F2"]}`: a gallery of figures whose `citation` frames came first, #185), '
+            "`access` (`{entry_id, title, tier, basis, reason, how_to_unlock}`: a publication whose text was "
+            "withheld or cut short this turn, once per publication, #186), `study` "
+            "(a walkthrough, quiz or key-concepts card), `navigate` (`{targets: [place ids], tour?, auto?}`: "
+            "places in the portal to show the reader, live only), `pages`, `suggestions`, `error` (with "
+            "`message_id` and `retryable`; the failed turn is stored) and `done` (`chat_id`, and `message_id` of "
+            "the stored answer, which feedback is sent to). Pass `contexts` (what the reader attached "
+            "in the viewer), `page` (the viewer page they are on), `portal_path` (the portal page they are on) "
+            "and `user_acquisition_id` (their copy, which "
+            "lets the assistant read it); all are stored on the message and returned with the chat. Responds "
+            "429 when the caller's daily allowance (messages or model seconds) is spent and 403 when their "
+            "assistant access is blocked."
         ),
         tags=["Assistant"],
         summary="Send a message",
@@ -265,13 +296,7 @@ class ChatMessages(AssistantView):
         try:
             services.assert_within_quota(user)
         except services.QuotaExceeded as error:
-            retry_after = max(int((error.reset_at - timezone.localtime()).total_seconds()), 1)
-            raise ProblemDetailException(
-                _("Daily assistant limit exceeded"),
-                status=HTTPStatus.TOO_MANY_REQUESTS,
-                detail=_("Used %(used)d of %(limit)d messages today.") % {"used": error.used, "limit": error.limit},
-                extra_headers=(("Retry-After", str(retry_after)),),
-            ) from error
+            raise self._quota(error) from error
 
         # The turn runs while the body streams, after the request span has
         # ended; bind it to the request's trace so the model call, its tools
@@ -287,6 +312,7 @@ class ChatMessages(AssistantView):
                     page=form.cleaned_data.get("page"),
                     document=self._chat_document(request, chat, form.cleaned_data.get("entry_id")),
                     language=form.cleaned_data.get("language") or None,
+                    portal_path=form.cleaned_data.get("portal_path"),
                 )
             ),
             content_type="text/event-stream",
@@ -295,6 +321,71 @@ class ChatMessages(AssistantView):
         # Stops nginx buffering the stream into a single delivery at the end.
         response["X-Accel-Buffering"] = "no"
         return response
+
+
+class MessageFeedback(AssistantView):
+    @openapi.metadata(
+        description=(
+            "Rate one of the assistant's answers in the caller's chat (IP-030 Q13): `rating` 1 or -1 and an "
+            "optional `reason`. A new rating replaces the previous one. Ratings are exported for evaluation by "
+            "`assistant_eval export --feedback`, to standard output only, for a person to anonymise."
+        ),
+        tags=["Assistant"],
+        summary="Rate an answer",
+    )
+    @openapi.response(HTTPStatus.OK, "The rated message", ChatMessageSerializer.Base)
+    def post(self, request, chat_id: UUID, message_id: UUID):
+        self._require_user(request)
+        chat = self._chat(request, chat_id)
+        message = chat.messages.filter(pk=message_id, role=ChatMessage.Role.ASSISTANT).first()
+        if message is None or not message.is_visible:
+            raise ProblemDetailException(_("Message not found"), status=HTTPStatus.NOT_FOUND)
+        form = FeedbackForm.create_from_request(request)
+        if not form.is_valid():
+            raise ValidationException(form)
+        message.feedback = {
+            "rating": form.cleaned_data["rating"],
+            "reason": form.cleaned_data.get("reason") or "",
+            "at": timezone.now().isoformat(),
+        }
+        message.save(update_fields=["feedback", "updated_at"])
+        return SingleResponse(request, data=ChatMessageSerializer.Base.model_validate(message))
+
+
+class Capabilities(AssistantView):
+    @openapi.metadata(
+        description=(
+            "What the assistant can do in this session, with an example message for each and up to three "
+            "starter prompts, in `language` (`sk`, `en`). No model is involved. With `entry_id` the card "
+            "includes the study tools when that publication is processed and readable here; `bound=1` adds "
+            "highlighting in the viewer; signed-in sessions get loans and shelf."
+        ),
+        tags=["Assistant"],
+        summary="Assistant capabilities",
+    )
+    def get(self, request):
+        from apps.assistant.capabilities import card
+        from apps.core.models import Entry
+        from apps.extraction.discovery import _entry_run
+
+        readable = False
+        entry_id = request.GET.get("entry_id")
+        if entry_id:
+            try:
+                entry_uuid = UUID(entry_id)
+            except ValueError:
+                entry_uuid = None
+            entry = Entry.objects.filter(pk=entry_uuid).first() if entry_uuid is not None else None
+            if entry is not None:
+                decision = access.decide(request, entry, surface=access.Surface.ASSISTANT)
+                readable = decision.allows(access.Tier.PASSAGE) and _entry_run(entry.pk) is not None
+        data = card(
+            request.GET.get("language") or getattr(request, "LANGUAGE_CODE", None),
+            authenticated=request.user.is_authenticated,
+            about_readable=readable,
+            bound=request.GET.get("bound") in ("1", "true"),
+        )
+        return SingleResponse(request, data=data)
 
 
 class Explain(AssistantView):
@@ -326,13 +417,7 @@ class Explain(AssistantView):
         try:
             services.assert_within_quota(user)
         except services.QuotaExceeded as error:
-            retry_after = max(int((error.reset_at - timezone.localtime()).total_seconds()), 1)
-            raise ProblemDetailException(
-                _("Daily assistant limit exceeded"),
-                status=HTTPStatus.TOO_MANY_REQUESTS,
-                detail=_("Used %(used)d of %(limit)d messages today.") % {"used": error.used, "limit": error.limit},
-                extra_headers=(("Retry-After", str(retry_after)),),
-            ) from error
+            raise self._quota(error) from error
 
         user_acquisition = self._reader_copy(request, form.cleaned_data["user_acquisition_id"])
         entry = user_acquisition.acquisition.entry
@@ -416,13 +501,7 @@ class Highlights(AssistantView):
         try:
             services.assert_within_quota(user)
         except services.QuotaExceeded as error:
-            retry_after = max(int((error.reset_at - timezone.localtime()).total_seconds()), 1)
-            raise ProblemDetailException(
-                _("Daily assistant limit exceeded"),
-                status=HTTPStatus.TOO_MANY_REQUESTS,
-                detail=_("Used %(used)d of %(limit)d messages today.") % {"used": error.used, "limit": error.limit},
-                extra_headers=(("Retry-After", str(retry_after)),),
-            ) from error
+            raise self._quota(error) from error
 
         user_acquisition = self._reader_copy(request, form.cleaned_data["user_acquisition_id"])
         if user_acquisition.user_id != user.pk:
@@ -470,6 +549,9 @@ class Highlights(AssistantView):
 
 
 class HighlightDetail(Highlights):
+    # Read-only: the inherited `post` would get an `annotation_id` it does not take and answer 500, not 405.
+    http_method_names = ["get", "head", "options"]
+
     @openapi.metadata(
         description="One agent annotation with its highlights; poll it while its status is `pending`.",
         tags=["Assistant"],

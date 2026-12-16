@@ -19,6 +19,8 @@ from apps.api.views import (
     languages,
     notification_contacts,
     reviews,
+    jobs,
+    instance_settings,
 )
 
 # IP-008 Phase 4: the Dataverse integration moved to `apps.dataverse`.
@@ -28,13 +30,35 @@ from apps.api.views import (
 # documented but never called by any workflow — kept as a 200 stub for
 # observability so an unexpected POST is visible in logs rather than
 # silently 404ing.
+from apps.content import views as content_views
 from apps.dataverse.views import PrepublishView as _DataversePrepublishView
+from apps.decider import views as decider_views
 from apps.extraction import admin_views as extraction_admin
 from apps.extraction import discovery as extraction_discovery
+from apps.extraction import figure_search as extraction_figure_search
+from apps.extraction import locator_views as extraction_locators
 from apps.extraction import views as extraction_views
+from apps.graph import views as graph_views
 from apps.readium.views.statistics import StatisticsView
 
 urlpatterns = [
+    # Instance settings (#20)
+    path("settings", instance_settings.SettingCollection.as_view(), name="setting-collection"),
+    path("settings/<str:key>", instance_settings.SettingDetail.as_view(), name="setting-detail"),
+    # Content policies (#174); the fixed paths before `<key>`.
+    path("cite", content_views.CiteReferences.as_view(), name="cite"),
+    path("content-policies", content_views.ContentPolicyCollection.as_view(), name="content-policy-collection"),
+    path("content-policies/schema", content_views.ContentPolicySchema.as_view(), name="content-policy-schema"),
+    path("content-policies/explain", content_views.ContentPolicyExplain.as_view(), name="content-policy-explain"),
+    path("content-policies/<str:key>", content_views.ContentPolicyDetail.as_view(), name="content-policy-detail"),
+    path(
+        "content-policies/<str:key>/versions",
+        content_views.ContentPolicyVersions.as_view(),
+        name="content-policy-versions",
+    ),
+    path(
+        "content-policies/<str:key>/assign", content_views.ContentPolicyAssign.as_view(), name="content-policy-assign"
+    ),
     # API keys
     path("api_keys", api_keys.ApiKeyManagement.as_view()),
     path("api_keys/<uuid:api_key_id>", api_keys.ApiKeyDetail.as_view()),
@@ -68,6 +92,22 @@ urlpatterns = [
     path("entries/facets", entries.EntryFacets.as_view()),
     path("entries/suggest", entries.EntrySuggest.as_view()),
     path("entries/passages", extraction_discovery.EntryPassages.as_view(), name="entry-passages"),
+    # Figures and tables across the library (#159)
+    path("search", extraction_figure_search.FigureSearch.as_view(), name="figure-search"),
+    # The library graph and the vectors behind it, read-only for the portal (#152)
+    path("entries/map", graph_views.LibraryMap.as_view(), name="entry-map"),
+    path("entries/<uuid:entry_id>/chapters", graph_views.EntryChapters.as_view(), name="entry-chapters"),
+    path("sections/<str:key>/related", graph_views.SectionRelated.as_view(), name="section-related"),
+    path("sections/<str:key>/prerequisites", graph_views.SectionPrerequisites.as_view(), name="section-prerequisites"),
+    path("sections/<str:key>/examples", graph_views.SectionExamples.as_view(), name="section-examples"),
+    path("concepts", graph_views.ConceptList.as_view(), name="concept-list"),
+    path("concepts/<str:key>", graph_views.ConceptDetail.as_view(), name="concept-detail"),
+    path("graph/overview", graph_views.GraphOverview.as_view(), name="graph-overview"),
+    # Labelling the decision model's calibration cases (#201)
+    path("sections/<str:key>/text", decider_views.SectionText.as_view(), name="section-text"),
+    path("decider/section-pairs", decider_views.SectionPairs.as_view(), name="decider-section-pairs"),
+    # Run-independent addresses of paragraphs, sections and figures (#171)
+    path("locators/<uuid:entry_id>/<str:key>", extraction_locators.EntryLocator.as_view(), name="entry-locator"),
     # Recommendations and figures from the extraction index (IP-018 Phase 8)
     path("entries/<uuid:entry_id>/similar", extraction_discovery.EntrySimilar.as_view(), name="entry-similar"),
     # IP-023: ratings and reviews
@@ -191,6 +231,12 @@ urlpatterns = [
         notification_contacts.NotificationContactDetail.as_view(),
         name="notification-contact-detail",
     ),
+    # Background jobs (IP-031)
+    path("jobs", jobs.JobCollection.as_view(), name="job-collection"),
+    path("jobs/kinds", jobs.JobKinds.as_view(), name="job-kinds"),
+    path("jobs/summary", jobs.JobSummary.as_view(), name="job-summary"),
+    path("jobs/runs", jobs.RunCollection.as_view(), name="job-run-collection"),
+    path("jobs/<uuid:job_id>", jobs.JobDetail.as_view(), name="job-detail"),
     # Status
     path("status", status.StatusManagement.as_view(), name="status"),
     # GitHub #131: admin dashboard statistics

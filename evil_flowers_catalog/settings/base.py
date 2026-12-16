@@ -31,6 +31,13 @@ if os.path.exists(ENV_FILE):
     load_dotenv(dotenv_path=ENV_FILE, verbose=True)
 
 INSTANCE_NAME = os.getenv("INSTANCE_NAME", "evilflowers.local")
+# `/api/v1/status` (#195): ask supervisord for its process states and fail with 503 unless all are RUNNING. On for the
+# Compose image (one container under supervisord); the k8s split (gunicorn as PID 1, Celery in their own pods)
+# sets `false`, and the endpoint then checks only the database, the broker and storage.
+EVILFLOWERS_STATUS_SUPERVISOR = os.getenv("EVILFLOWERS_STATUS_SUPERVISOR", "true").lower() in ("true", "1")
+EVILFLOWERS_STATUS_SUPERVISOR_SOCKET = os.getenv("EVILFLOWERS_STATUS_SUPERVISOR_SOCKET", "/tmp/supervisor.sock")
+# Seconds the broker check of `/api/v1/status` waits for a connection.
+EVILFLOWERS_STATUS_TIMEOUT = float(os.getenv("EVILFLOWERS_STATUS_TIMEOUT", 2.0))
 
 if BUILD_FILE.exists():
     with open(BUILD_FILE) as f:
@@ -58,7 +65,10 @@ ALLOWED_HOSTS = os.getenv("ALLOWED_HOSTS", "").split(";") + ["localhost"]
 # Application definition
 
 INSTALLED_APPS = [
-    "django.contrib.admin",
+    # IP-035: the console's templates override the admin's, so it comes first; the admin app itself runs
+    # with the console's site as the default (`ElviraAdminConfig`).
+    "apps.console",
+    "apps.console.apps.ElviraAdminConfig",
     "django.contrib.sessions",
     "django.contrib.staticfiles",
     "django.contrib.auth",
@@ -81,6 +91,11 @@ INSTALLED_APPS = [
     "apps.mcp",
     "apps.assistant",
     "apps.extraction",
+    "apps.graph",
+    "apps.content",
+    "apps.decider",
+    "apps.oai",
+    "apps.harvest",
 ]
 
 MIDDLEWARE = [
@@ -89,6 +104,10 @@ MIDDLEWARE = [
     # Must run first: fixes the request scheme before anything builds URLs.
     "apps.api.middleware.public_scheme.PublicSchemeMiddleware",
     "django.middleware.security.SecurityMiddleware",
+    # IP-035: serves `/static/` (admin and console assets) from the image's STATIC_ROOT, already
+    # compressed and with far-future caching for hashed names; answers before the GZip and
+    # Cache-Control middleware below ever see the request.
+    "whitenoise.middleware.WhiteNoiseMiddleware",
     # GZip compresses the highly-repetitive OPDS Atom XML and entry JSON
     # payloads (which now carry ~15 LCP fields per entry). Placed high so it
     # wraps the response body produced by the middleware below it.
@@ -260,6 +279,29 @@ USE_TZ = True
 
 STATIC_URL = "/static/"
 STATIC_ROOT = os.path.join(BASE_DIR, "static")
+# IP-035: `collectstatic` runs at image build (Dockerfile); `production.py` switches to WhiteNoise's
+# hashed, pre-compressed manifest storage. Here (development, tests) files come straight from the apps.
+STORAGES = {
+    "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+    "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
+}
+
+# IP-035: the administration console (Django admin at EVILFLOWERS_ADMIN_PATH).
+# Off = the admin is not mounted at all (404), like the MCP and assistant switches.
+EVILFLOWERS_ADMIN_ENABLED = _bool_env("EVILFLOWERS_ADMIN_ENABLED", default=True)
+EVILFLOWERS_ADMIN_PATH = os.getenv("EVILFLOWERS_ADMIN_PATH", "admin/").strip("/") + "/"
+# Comma-separated module keys (`library,lending,jobs`), `all`, or unset for each module's default
+# (`apps.console.modules`). The instance setting `admin.modules` overrides it at runtime.
+EVILFLOWERS_ADMIN_MODULES = os.getenv("EVILFLOWERS_ADMIN_MODULES") or None
+# Every add/change/delete off for the whole deployment, whatever each model admin allows.
+EVILFLOWERS_ADMIN_READ_ONLY = _bool_env("EVILFLOWERS_ADMIN_READ_ONLY", default=False)
+# Link of a trace id on the console's Jobs page, `{trace_id}` replaced (e.g. a Grafana Explore/Tempo URL).
+# Empty = the id is shown as text.
+EVILFLOWERS_TRACE_URL_TEMPLATE = os.getenv("EVILFLOWERS_TRACE_URL_TEMPLATE", "")
+
+# Origins allowed to POST forms (the admin login) besides the request's own host, e.g. when a proxy
+# rewrites Host. Comma-separated, with scheme. The public base URL is always trusted.
+CSRF_TRUSTED_ORIGINS = [origin.strip() for origin in os.getenv("CSRF_TRUSTED_ORIGINS", "").split(",") if origin.strip()]
 
 MEDIA_URL = "/media/"
 MEDIA_ROOT = os.getenv("MEDIA_ROOT", os.path.join(BASE_DIR, "media"))
@@ -325,11 +367,36 @@ EVILFLOWERS_SEARCH_TRIGRAM_THRESHOLD = float(os.getenv("EVILFLOWERS_SEARCH_TRIGR
 # Minimum trigram similarity of a title word / author name offered as `did_you_mean`.
 EVILFLOWERS_SEARCH_SUGGEST_THRESHOLD = float(os.getenv("EVILFLOWERS_SEARCH_SUGGEST_THRESHOLD", 0.3))
 
-EVILFLOWERS_IDENTIFIERS = ["isbn", "google", "doi", "dataverse_pid", "dataverse_dataset_id"]
+EVILFLOWERS_IDENTIFIERS = ["isbn", "issn", "ccnb", "google", "doi", "dataverse_pid", "dataverse_dataset_id"]
+
+# IP-033 Q8: external systems an entry can be linked to, one `Entry.identifiers` key each (apps.core.identifiers).
+# JSON list of {"key", "name", "kind", "marc_org_code", "record_url_template"}; e.g. the STU library's ARL.
+EVILFLOWERS_EXTERNAL_SYSTEMS = json.loads(os.getenv("EVILFLOWERS_EXTERNAL_SYSTEMS") or "[]")
+
+# IP-033 Q9: prefix of Elvira's own MARC 035 control number; "ELVIRA" until STU agrees a code with CVT.
+EVILFLOWERS_MARC_ORG_CODE = os.getenv("EVILFLOWERS_MARC_ORG_CODE", "ELVIRA")
+
+# IP-033: the OAI-PMH data provider at /oai. Identifiers are oai:<repository identifier>:<entry uuid>.
+EVILFLOWERS_OAI_ENABLED = bool(int(os.getenv("EVILFLOWERS_OAI_ENABLED", "1")))
+EVILFLOWERS_OAI_REPOSITORY_IDENTIFIER = os.getenv(
+    "EVILFLOWERS_OAI_REPOSITORY_IDENTIFIER", "evilflowers.elvira.stuba.sk"
+)
+EVILFLOWERS_OAI_REPOSITORY_NAME = os.getenv("EVILFLOWERS_OAI_REPOSITORY_NAME", "Elvira digital library")
+EVILFLOWERS_OAI_PAGE_SIZE = int(os.getenv("EVILFLOWERS_OAI_PAGE_SIZE", 100))
+# Nightly reconcile of oai_records (catches QuerySet.update() and bulk changes); empty disables.
+EVILFLOWERS_OAI_RECONCILE_SCHEDULE = os.getenv("EVILFLOWERS_OAI_RECONCILE_SCHEDULE", "40 2 * * *")
 
 EVILFLOWERS_ENFORCE_USER_ACQUISITIONS = bool(int(os.getenv("EVILFLOWERS_ENFORCE_USER_ACQUISITIONS", "0")))
 
-EVILFLOWERS_USER_ACQUISITION_MODE = os.getenv("EVILFLOWERS_USER_ACQUISITION_MODE", "single")
+# IP-036: `EVILFLOWERS_USER_ACQUISITION_MODE` (single/multiple) is gone. A personal request reuses the reader's live
+# grant of the same acquisition and page range, or creates one (`UserAcquisition.objects.equivalent`).
+# Whose personalised copy a download is: `reader` (one per reader and variant, watermarked with the reader and a copy
+# id; re-opens never render again) or `grant` (one per grant, watermarked with the grant id, as before IP-036).
+EVILFLOWERS_PERSONALISED_COPY_SCOPE = os.getenv("EVILFLOWERS_PERSONALISED_COPY_SCOPE", "reader")
+# Signed-URL ranges of a pinned reading session served without the database (IP-036 Phase 3); 0 = full path always.
+EVILFLOWERS_FILES_RANGE_FAST_PATH = bool(int(os.getenv("EVILFLOWERS_FILES_RANGE_FAST_PATH", "1")))
+# Render the copy of a new personal grant of a PDF in a worker before its first GET (IP-036 Phase 5).
+EVILFLOWERS_PERSONALISED_PRERENDER = bool(int(os.getenv("EVILFLOWERS_PERSONALISED_PRERENDER", "1")))
 
 # IP blocking: comma-separated CIDR ranges (e.g. "147.175.0.0/16,158.195.0.0/16"), null disables
 _ip_ranges = os.getenv("EVILFLOWERS_ALLOWED_IP_RANGES")
@@ -367,6 +434,15 @@ EVILFLOWERS_FILES_CACHE_CONTROL_IMMUTABLE = os.getenv(
 EVILFLOWERS_FILES_CACHE_CONTROL_PRIVATE = os.getenv(
     "EVILFLOWERS_FILES_CACHE_CONTROL_PRIVATE", "private, max-age=0, must-revalidate"
 )
+
+# Lifetime of the signed, reusable download URL of a user acquisition (`stream_url`, #214), in seconds:
+# long enough for a reading session, never past the acquisition's own expiry.
+EVILFLOWERS_FILES_SIGNED_URL_TTL = int(os.getenv("EVILFLOWERS_FILES_SIGNED_URL_TTL", 6 * 3600))
+# Personalised PDFs are rendered from a shared, normalised base of the source (#214,
+# apps/files/personalised.py): the full rewrite runs once per file (in a Celery worker, after the file's
+# first reader) instead of once per reader. A base outlives its last use by BASE_IDLE_HOURS.
+EVILFLOWERS_PERSONALISED_SHARED_BASE = bool(int(os.getenv("EVILFLOWERS_PERSONALISED_SHARED_BASE", "1")))
+EVILFLOWERS_PERSONALISED_BASE_IDLE_HOURS = float(os.getenv("EVILFLOWERS_PERSONALISED_BASE_IDLE_HOURS", 7 * 24))
 
 # MCP (Model Context Protocol) server — IP-014.
 # The endpoint is mounted only when enabled, so an operator who does not want
@@ -454,11 +530,109 @@ EVILFLOWERS_ASSISTANT_PARAGRAPH_MIN_SCORE = float(os.getenv("EVILFLOWERS_ASSISTA
 EVILFLOWERS_ASSISTANT_PARAGRAPH_CANDIDATES = int(os.getenv("EVILFLOWERS_ASSISTANT_PARAGRAPH_CANDIDATES", 40))
 
 # Daily per-user quota. Overridable per user via `AssistantUserPolicy`.
-# Tokens are booked per model round (prompt + output), and a turn takes 2-4 rounds of a
-# ~1.5-2.5K-token prompt, so 50K ran out after ~8 questions (IP-022 Q1). Self-hosted, the
-# scarce resource is CPU time; the message limit is the real brake.
+# IP-030 Q2: the scarce resource is model time, not tokens (input tokens include the cached prefix, so a
+# long chat booked 25K "tokens" for 3 s of work). The quota counts model seconds (prompt evaluation +
+# generation, as the backend reports them) per reader and day, plus the message limit. 0 = no seconds
+# limit (the default): a turn takes 160-390 s on CPU today, so any number set before the Phase 0 baseline
+# (the p90 of a reader's day) would cut readers off after a handful of questions. Seconds are recorded either way.
 EVILFLOWERS_ASSISTANT_DAILY_LIMIT_MESSAGES = int(os.getenv("EVILFLOWERS_ASSISTANT_DAILY_LIMIT_MESSAGES", 100))
-EVILFLOWERS_ASSISTANT_DAILY_LIMIT_TOKENS = int(os.getenv("EVILFLOWERS_ASSISTANT_DAILY_LIMIT_TOKENS", 200000))
+EVILFLOWERS_ASSISTANT_DAILY_LIMIT_SECONDS = int(os.getenv("EVILFLOWERS_ASSISTANT_DAILY_LIMIT_SECONDS", 0))
+
+# Inference backend for the assistant model (IP-030 §5): `ollama` (`/api/chat`, the settings above) or
+# `llama-server` (llama.cpp's OpenAI-compatible `/v1/chat/completions`, with per-chat slot save/restore).
+EVILFLOWERS_ASSISTANT_BACKEND = os.getenv("EVILFLOWERS_ASSISTANT_BACKEND", "ollama")
+# llama-server base URL (without /v1), e.g. http://llm.elvira.internal; model name as served (`--alias`).
+EVILFLOWERS_ASSISTANT_LLAMA_ENDPOINT = os.getenv("EVILFLOWERS_ASSISTANT_LLAMA_ENDPOINT", "")
+EVILFLOWERS_ASSISTANT_LLAMA_MODEL = os.getenv("EVILFLOWERS_ASSISTANT_LLAMA_MODEL", "elvira-assistant")
+EVILFLOWERS_ASSISTANT_LLAMA_HOST = os.getenv("EVILFLOWERS_ASSISTANT_LLAMA_HOST", "")
+# Slots the server runs (`--parallel`); each chat turn leases one for all its rounds.
+EVILFLOWERS_ASSISTANT_LLAMA_SLOTS = int(os.getenv("EVILFLOWERS_ASSISTANT_LLAMA_SLOTS", 2))
+# Save and restore a chat's slot to `--slot-save-path` between turns (1) or not (0).
+EVILFLOWERS_ASSISTANT_LLAMA_SLOT_FILES = _bool_env("EVILFLOWERS_ASSISTANT_LLAMA_SLOT_FILES", default=True)
+# Seconds a request waits for a free slot before the turn fails as unavailable.
+EVILFLOWERS_ASSISTANT_LLAMA_SLOT_WAIT = float(os.getenv("EVILFLOWERS_ASSISTANT_LLAMA_SLOT_WAIT", 120))
+# Sampling (empty = the server's default); Qwen's non-thinking recommendation is 0.7 / 0.8 / 20.
+EVILFLOWERS_ASSISTANT_LLAMA_TOP_P = os.getenv("EVILFLOWERS_ASSISTANT_LLAMA_TOP_P", "")
+EVILFLOWERS_ASSISTANT_LLAMA_TOP_K = os.getenv("EVILFLOWERS_ASSISTANT_LLAMA_TOP_K", "")
+
+# Hard stop for a runaway answer (IP-030 §5), in generated tokens; study artefacts get the second value.
+# Slovak takes ~2 tokens a word, so these sit well above the prompt's 250-word answer limit. 0 = not sent.
+EVILFLOWERS_ASSISTANT_NUM_PREDICT = int(os.getenv("EVILFLOWERS_ASSISTANT_NUM_PREDICT", 600))
+EVILFLOWERS_ASSISTANT_STUDY_NUM_PREDICT = int(os.getenv("EVILFLOWERS_ASSISTANT_STUDY_NUM_PREDICT", 900))
+
+# Evidence first (IP-030 §1): a pack of catalog hits, passages and figures gathered before the first
+# model round. Off until `assistant_eval` shows fewer rounds and an earlier first token.
+EVILFLOWERS_ASSISTANT_PREFETCH = _bool_env("EVILFLOWERS_ASSISTANT_PREFETCH", default=False)
+EVILFLOWERS_ASSISTANT_PACK_ENTRIES = int(os.getenv("EVILFLOWERS_ASSISTANT_PACK_ENTRIES", 5))
+EVILFLOWERS_ASSISTANT_PACK_PASSAGES = int(os.getenv("EVILFLOWERS_ASSISTANT_PACK_PASSAGES", 5))
+EVILFLOWERS_ASSISTANT_PACK_FIGURES = int(os.getenv("EVILFLOWERS_ASSISTANT_PACK_FIGURES", 3))
+# Sections of other books (SIMILAR_TO) added when a reader's question finds evidence in their book only (#157).
+EVILFLOWERS_ASSISTANT_PACK_ELSEWHERE = int(os.getenv("EVILFLOWERS_ASSISTANT_PACK_ELSEWHERE", 2))
+# Relevance floor (cosine) of a passage or figure in the pack; tuned on the gold set.
+EVILFLOWERS_ASSISTANT_PACK_MIN_SCORE = float(os.getenv("EVILFLOWERS_ASSISTANT_PACK_MIN_SCORE", 0.80))
+# Pages a study tool (walkthrough, quiz, key concepts, section summary) may read per turn (Q8).
+EVILFLOWERS_ASSISTANT_STUDY_MAX_PAGES = int(os.getenv("EVILFLOWERS_ASSISTANT_STUDY_MAX_PAGES", 6))
+# Quiz questions about a figure (#166): the item names an F# label the card shows. Off until the portal's quiz card
+# renders `figure`; until then a question about a diagram the reader cannot see would be unanswerable.
+EVILFLOWERS_ASSISTANT_QUIZ_FIGURES = _bool_env("EVILFLOWERS_ASSISTANT_QUIZ_FIGURES", default=False)
+# Send a figure's crop to the model when the reader asks what it shows (Q4). Only with a model and server that
+# accept images (Qwen3.6 with its vision projector; llama-server needs `--mmproj`); otherwise the caption and the
+# referring paragraph answer.
+EVILFLOWERS_ASSISTANT_VISION = _bool_env("EVILFLOWERS_ASSISTANT_VISION", default=False)
+# `annotate_figure` (#179): the model points at parts of a cited figure, the vision model locates them, the portal
+# draws the marks. Needs EVILFLOWERS_ASSISTANT_VISION. Off by default: the tool adds ~150 tokens to the first round
+# of every chat, past the CPU prefix budget (`test_tool_surface`), and grounding accuracy is unmeasured.
+EVILFLOWERS_ASSISTANT_FIGURE_MARKS = _bool_env("EVILFLOWERS_ASSISTANT_FIGURE_MARKS", default=False)
+# Figures (and tables) found by search_regions must reach this cosine similarity.
+EVILFLOWERS_SEARCH_REGION_MIN_SCORE = float(os.getenv("EVILFLOWERS_SEARCH_REGION_MIN_SCORE", 0.78))
+# Decider thresholds per region kind (#189, `apps.extraction.bands`), JSON, e.g.
+# {"figure": {"hide": ["stamp", "decoration", "blank"], "upper": 0.9, "lower": 0.6}, "table": {"upper": 0.7,
+# "lower": 0.3}}. Empty: the catalog bands nothing itself and stores the band the worker sent. Set from calibration
+# (knowledge#65), then `manage.py reband_regions` applies it to the stored probabilities.
+EVILFLOWERS_DECIDER_BANDS = json.loads(os.getenv("EVILFLOWERS_DECIDER_BANDS") or "{}")
+# The catalog's own calls to `decider` (#190, #191; contract knowledge#64). Empty URL: the night sweeps are off.
+# `edge` and `subject` thresholds go into EVILFLOWERS_DECIDER_BANDS as well, from calibration, e.g.
+# {"edge": {"hide": ["none"], "upper": 0.9}, "subject": {"upper": 0.9, "lower": 0.5}}. Without them nothing is
+# hidden or filed: every answer is stored, and every subject suggestion waits in the review queue.
+EVILFLOWERS_DECIDER_URL = os.getenv("EVILFLOWERS_DECIDER_URL", "").rstrip("/")
+EVILFLOWERS_DECIDER_VISION_URL = os.getenv("EVILFLOWERS_DECIDER_VISION_URL", "").rstrip("/")
+EVILFLOWERS_DECIDER_TIMEOUT = float(os.getenv("EVILFLOWERS_DECIDER_TIMEOUT", 60))
+# The checkpoint asked for in every call; without it Laya may route to its English checkpoint (slow swap).
+EVILFLOWERS_DECIDER_MODEL = os.getenv("EVILFLOWERS_DECIDER_MODEL", "multilingual")
+# Nightly sweeps, before `graph-rebuild` (04:50), each bounded by items and by seconds. Empty schedule: off.
+EVILFLOWERS_DECIDER_EDGE_SCHEDULE = os.getenv(
+    "EVILFLOWERS_DECIDER_EDGE_SCHEDULE", "0 1 * * *" if EVILFLOWERS_DECIDER_URL else ""
+)
+EVILFLOWERS_DECIDER_EDGE_LIMIT = int(os.getenv("EVILFLOWERS_DECIDER_EDGE_LIMIT", 5000))
+EVILFLOWERS_DECIDER_SUBJECT_SCHEDULE = os.getenv(
+    "EVILFLOWERS_DECIDER_SUBJECT_SCHEDULE", "5 3 * * *" if EVILFLOWERS_DECIDER_URL else ""
+)
+EVILFLOWERS_DECIDER_SUBJECT_LIMIT = int(os.getenv("EVILFLOWERS_DECIDER_SUBJECT_LIMIT", 500))
+# Seconds each sweep may call the decider: 01:00 + 100 min and 03:05 + 100 min both end before 04:50.
+EVILFLOWERS_DECIDER_SWEEP_SECONDS = int(os.getenv("EVILFLOWERS_DECIDER_SWEEP_SECONDS", 100 * 60))
+# Category schemes the subject sweep offers and counts (the catalog's UDC / MDT terms).
+EVILFLOWERS_DECIDER_SUBJECT_SCHEMES = [
+    scheme.strip()
+    for scheme in os.getenv("EVILFLOWERS_DECIDER_SUBJECT_SCHEMES", "MDT,UDC").split(",")
+    if scheme.strip()
+]
+# #206: MENTIONS (section → concept: explains / uses / named) and SHOWS (paragraph → figure: refers or not), after the
+# edge sweep and before `graph-rebuild`. `named` / `no` above the `mention` / `shows` rule's `upper` in
+# EVILFLOWERS_DECIDER_BANDS keep the edge out of the graph; without thresholds every edge stays. 02:45 is after the edge
+# sweep's budget (01:00 + 100 min); it shares the night with the subject sweep (03:05), so with one maintenance worker
+# slot a full-budget night pushes the subject sweep later: lower EVILFLOWERS_DECIDER_MENTION_LIMIT if it does.
+EVILFLOWERS_DECIDER_MENTION_SCHEDULE = os.getenv(
+    "EVILFLOWERS_DECIDER_MENTION_SCHEDULE", "45 2 * * *" if EVILFLOWERS_DECIDER_URL else ""
+)
+EVILFLOWERS_DECIDER_MENTION_LIMIT = int(os.getenv("EVILFLOWERS_DECIDER_MENTION_LIMIT", 2000))
+# #203: `related_sections` multiplies a pair's SIMILAR_TO weight by its relation's factor, only when the relation's p
+# reaches the `edge` rule's `upper` (EVILFLOWERS_DECIDER_BANDS). JSON, e.g. {"same": 1.2, "pre": 1.1, "example": 1.0,
+# "loose": 0.7}. Without thresholds no factor applies.
+EVILFLOWERS_DECIDER_RELATION_WEIGHTS = json.loads(os.getenv("EVILFLOWERS_DECIDER_RELATION_WEIGHTS") or "{}")
+# #207: candidate entries (title + author, year ± 1) the decider chooses among for a harvested record that matched
+# no identifier. Suggestions only: a librarian links or creates (sync conflicts inbox), until a `harvest_match`
+# threshold exists.
+EVILFLOWERS_DECIDER_MATCH_CANDIDATES = int(os.getenv("EVILFLOWERS_DECIDER_MATCH_CANDIDATES", 5))
 
 # Context policy (IP-015 D3). While a conversation is warm the full history is
 # replayed unchanged so the prompt prefix stays byte-identical and Ollama can
@@ -488,6 +662,38 @@ EVILFLOWERS_EXTRACTION_EMBED_TIMEOUT = int(os.getenv("EVILFLOWERS_EXTRACTION_EMB
 # A `running` run no service has reported to for this many hours is failed, so a backfill retries it
 # (a lost task never reports). Counted from the last report, not the start; 0 turns the sweep off.
 EVILFLOWERS_EXTRACTION_STALE_HOURS = float(os.getenv("EVILFLOWERS_EXTRACTION_STALE_HOURS", 24))
+# Re-running single steps of a failed run (`extraction.run` with `{"steps": [...]}`, #183). Needs an analyzer that
+# understands the `steps` kwarg and posts a step `/start`; an older one ignores it and the run stays failed, so the
+# request would do nothing. Off until the analyzer in use supports it.
+EVILFLOWERS_EXTRACTION_STEP_RERUN = bool(int(os.getenv("EVILFLOWERS_EXTRACTION_STEP_RERUN", "0")))
+
+# Background jobs (IP-031)
+# A queued job older than this is flagged `stale`: almost certainly it never reached a worker.
+EVILFLOWERS_JOBS_STALE_MINUTES = int(os.getenv("EVILFLOWERS_JOBS_STALE_MINUTES", 60))
+# A started job with no event for its time limit plus this grace is marked `lost` by the sweeper.
+EVILFLOWERS_JOBS_LOST_GRACE_MINUTES = int(os.getenv("EVILFLOWERS_JOBS_LOST_GRACE_MINUTES", 15))
+# Time limit of a service task without a job kind: services hold tasks for hours (#120), so the
+# catalog's own CELERY_TASK_TIME_LIMIT would call them lost. Default: the broker visibility timeout.
+EVILFLOWERS_JOBS_SERVICE_TIME_LIMIT_HOURS = float(os.getenv("EVILFLOWERS_JOBS_SERVICE_TIME_LIMIT_HOURS", 12))
+# A queued job with no event at all after this long is marked `lost` (missed events, a task lost in the
+# broker). Long enough for a backfill's backlog to drain; until then it shows as `stale`.
+EVILFLOWERS_JOBS_QUEUED_LOST_HOURS = float(os.getenv("EVILFLOWERS_JOBS_QUEUED_LOST_HOURS", 48))
+# Retention: succeeded and revoked jobs, then failed, lost and rejected ones. The newest job per kind and
+# subject is always kept, so an entry's "current state" survives.
+EVILFLOWERS_JOBS_RETENTION_DAYS = int(os.getenv("EVILFLOWERS_JOBS_RETENTION_DAYS", 30))
+EVILFLOWERS_JOBS_RETENTION_FAILED_DAYS = int(os.getenv("EVILFLOWERS_JOBS_RETENTION_FAILED_DAYS", 90))
+# Task names never written to the ledger (csv).
+EVILFLOWERS_JOBS_IGNORE_TASKS = frozenset(
+    name.strip() for name in os.getenv("EVILFLOWERS_JOBS_IGNORE_TASKS", "").split(",") if name.strip()
+)
+# Lifetime of the per-run token an outcome file must carry (#169). 0: queued-lost hours + the kind's
+# time limit + the lost grace, i.e. as long as the run can still end without being called lost.
+EVILFLOWERS_JOBS_OUTCOME_TOKEN_TTL_SECONDS = int(os.getenv("EVILFLOWERS_JOBS_OUTCOME_TOKEN_TTL_SECONDS", 0))
+# OCR (#146): off until an OCR worker consumes `evilflowers_ocr_worker`; otherwise every task would wait forever.
+EVILFLOWERS_OCR_ENABLED = _bool_env("EVILFLOWERS_OCR_ENABLED", default=False)
+EVILFLOWERS_OCR_QUEUE = os.getenv("EVILFLOWERS_OCR_QUEUE", "evilflowers_ocr_worker")
+# Seconds an OCR task may run before the sweeper calls it lost (large scans take long).
+EVILFLOWERS_OCR_TIME_LIMIT = int(os.getenv("EVILFLOWERS_OCR_TIME_LIMIT", 4 * 60 * 60))
 
 # Events
 EVILFLOWERS_EVENT_BROKER_EXECUTOR = os.getenv("EVILFLOWERS_EVENT_BROKER_EXECUTOR")
@@ -578,6 +784,10 @@ EVILFLOWERS_READIUM_EXPIRY_REMINDER_DAYS = int(os.getenv("EVILFLOWERS_READIUM_EX
 _max_renewals = os.getenv("EVILFLOWERS_READIUM_MAX_RENEWALS")
 EVILFLOWERS_READIUM_MAX_RENEWALS = int(_max_renewals) if _max_renewals else None
 
+# #198: shortest LCP passphrase a user may set. The passphrase is the only secret protecting a downloaded
+# .lcpl, so it follows the password minimum (MCP accounts: 8) rather than the old 4. Existing hashes stay valid.
+EVILFLOWERS_LCP_PASSPHRASE_MIN_LENGTH = int(os.getenv("EVILFLOWERS_LCP_PASSPHRASE_MIN_LENGTH", 8))
+
 # IP-009 Phase 4: capability-token TTLs (seconds). `LCPL_TTL` covers
 # single-use download tokens minted from `POST /licenses/{id}/download-tokens`.
 # `LCPL_FEED_TTL` covers multi-use tokens embedded in OPDS feed
@@ -601,10 +811,20 @@ EVILFLOWERS_EMBEDDING_API_KEY = os.getenv("EVILFLOWERS_EMBEDDING_API_KEY", "")
 EVILFLOWERS_EMBEDDING_HOST = os.getenv("EVILFLOWERS_EMBEDDING_HOST", "")
 # `model@revision` stored with every vector; empty = read from TEI's /info.
 EVILFLOWERS_EMBEDDING_MODEL = os.getenv("EVILFLOWERS_EMBEDDING_MODEL", "")
+# Gateway lane of document batches (entries, regions, passages), sent as `x-embed-lane` like the text
+# worker's TEI_LANE: `bulk` has a 150 s timeout and E-core pods and keeps batches away from searches.
+# Empty: no header (default lane). Readers' queries never carry it.
+EVILFLOWERS_EMBEDDING_BATCH_LANE = os.getenv("EVILFLOWERS_EMBEDDING_BATCH_LANE", "bulk")
+# Seconds one batch request waits; matches the bulk lane's gateway timeout.
+EVILFLOWERS_EMBEDDING_BATCH_TIMEOUT = float(os.getenv("EVILFLOWERS_EMBEDDING_BATCH_TIMEOUT", 150))
 # Seconds a catalog search (`GET /api/v1/entries?query=`, OPDS search) waits for TEI to embed the query
 # (#134). Later the search runs on the words only (`metadata.search.degraded`). Type-ahead never waits:
 # it uses a query vector only when one is already cached.
 EVILFLOWERS_EMBEDDING_QUERY_TIMEOUT = float(os.getenv("EVILFLOWERS_EMBEDDING_QUERY_TIMEOUT", 0.3))
+# The query is embedded on a thread while the lexical leg runs (#141); `false` keeps it on the request
+# thread, after the lexical query. Threads per process (gunicorn worker, Celery child).
+EVILFLOWERS_SEARCH_EMBED_CONCURRENT = os.getenv("EVILFLOWERS_SEARCH_EMBED_CONCURRENT", "true").lower() == "true"
+EVILFLOWERS_SEARCH_EMBED_THREADS = int(os.getenv("EVILFLOWERS_SEARCH_EMBED_THREADS", 4))
 # Hybrid search (IP-021): entries whose cosine similarity to the query is at least this, at most
 # this many, are fused with the lexical results by Reciprocal Rank Fusion (k).
 EVILFLOWERS_SEARCH_VECTOR_MIN_SCORE = float(os.getenv("EVILFLOWERS_SEARCH_VECTOR_MIN_SCORE", 0.8))
@@ -615,6 +835,18 @@ EVILFLOWERS_SEARCH_VECTOR_WEIGHT = float(os.getenv("EVILFLOWERS_SEARCH_VECTOR_WE
 # Search inside publications (`GET /api/v1/entries/passages`, #60): paragraphs at least this similar
 # to the query. Uncalibrated, starts at the entry threshold; calibrate with VECTOR_MIN_SCORE on dev.
 EVILFLOWERS_SEARCH_PASSAGE_MIN_SCORE = float(os.getenv("EVILFLOWERS_SEARCH_PASSAGE_MIN_SCORE", 0.8))
+# Cross-lingual passage search (#188), both off by default until `assistant_eval retrieval --variant` has measured
+# them on the gold set. Weight of the word channel in the passage fusion (the vectors weigh 1.0); option C.
+EVILFLOWERS_SEARCH_PASSAGE_WORD_WEIGHT = float(os.getenv("EVILFLOWERS_SEARCH_PASSAGE_WORD_WEIGHT", 1.0))
+# Option B: the shared tei-rerank (bge-reranker-v2-m3) reorders the best fused paragraphs. Empty URL = off.
+# k8s: http://tei-rerank.shared.svc.cluster.local; key as for tei-embed unless set.
+EVILFLOWERS_SEARCH_PASSAGE_RERANK_URL = os.getenv("EVILFLOWERS_SEARCH_PASSAGE_RERANK_URL", "")
+EVILFLOWERS_SEARCH_PASSAGE_RERANK_API_KEY = os.getenv("EVILFLOWERS_SEARCH_PASSAGE_RERANK_API_KEY", "")
+EVILFLOWERS_SEARCH_PASSAGE_RERANK_HOST = os.getenv("EVILFLOWERS_SEARCH_PASSAGE_RERANK_HOST", "")
+# Fused paragraphs given to the reranker (one batch per search, CPU), and seconds it may take before the fused order
+# stands.
+EVILFLOWERS_SEARCH_PASSAGE_RERANK_CANDIDATES = int(os.getenv("EVILFLOWERS_SEARCH_PASSAGE_RERANK_CANDIDATES", 30))
+EVILFLOWERS_SEARCH_PASSAGE_RERANK_TIMEOUT = float(os.getenv("EVILFLOWERS_SEARCH_PASSAGE_RERANK_TIMEOUT", 3.0))
 
 
 # Dataverse integration
@@ -645,6 +877,17 @@ EVILFLOWERS_DATAVERSE_RESUME_WORKFLOW_INITIAL_DELAY = float(os.getenv("DATAVERSE
 EVILFLOWERS_DATAVERSE_AUTO_WHITELIST_WORKFLOW_RESUME = _bool_env(
     "DATAVERSE_AUTO_WHITELIST_WORKFLOW_RESUME", default=False
 )
+# IP-034 Q5: superuser token for outbound writes (`publish?type=updatecurrent`, dataset creation). Environment
+# only — never the settings store, which MCP `get_setting` can read. Empty: outbound sync is off.
+EVILFLOWERS_DATAVERSE_SUPERUSER_TOKEN = (os.getenv("EVILFLOWERS_DATAVERSE_SUPERUSER_TOKEN") or "").strip()
+# Contact of datasets the catalog creates (citation `datasetContact` is required); empty: EVILFLOWERS_CONTACT_EMAIL.
+EVILFLOWERS_DATAVERSE_CONTACT_EMAIL = os.getenv("EVILFLOWERS_DATAVERSE_CONTACT_EMAIL", "")
+
+# IP-034: the harvesting client. The tick applies a `harvest.run` job for every enabled source whose own cron
+# schedule is due; empty disables scheduled harvests (manual runs still work).
+EVILFLOWERS_HARVEST_TICK_SCHEDULE = os.getenv("EVILFLOWERS_HARVEST_TICK_SCHEDULE", "*/5 * * * *")
+EVILFLOWERS_HARVEST_HTTP_TIMEOUT = int(os.getenv("EVILFLOWERS_HARVEST_HTTP_TIMEOUT", 60))
+EVILFLOWERS_HARVEST_BATCH_SIZE = int(os.getenv("EVILFLOWERS_HARVEST_BATCH_SIZE", 100))
 
 # Cache
 EVILFLOWERS_CACHE_SERVER_HASHES = timedelta(minutes=int(os.getenv("EVILFLOWERS_CACHE_HASHES", 7 * 24 * 60)))
@@ -682,6 +925,11 @@ EVILFLOWERS_NOTIFICATION_SCOPED_TOKEN_TTL_HOURS = int(os.getenv("EVILFLOWERS_NOT
 # deployments already set that one to the public https origin, while this one
 # was left unset, so every e-mail link pointed at http://127.0.0.1:8000.
 EVILFLOWERS_BASE_URL = os.getenv("EVILFLOWERS_BASE_URL", EVILFLOWERS_READIUM_BASE_URL)
+# IP-035: the admin login POSTs from the public origin; trust it even when a proxy rewrites Host.
+if EVILFLOWERS_BASE_URL and EVILFLOWERS_BASE_URL.startswith("https://"):
+    _public_origin = "/".join(EVILFLOWERS_BASE_URL.split("/")[:3])
+    if _public_origin not in CSRF_TRUSTED_ORIGINS:
+        CSRF_TRUSTED_ORIGINS.append(_public_origin)
 # Library name shown in the notification header / footer ("Digitálna knižnica
 # Elvíra / Digital Library Elvira" on STU deployments).
 EVILFLOWERS_NOTIFICATION_LIBRARY_NAME = os.getenv("EVILFLOWERS_NOTIFICATION_LIBRARY_NAME", "Evil Flowers Catalog")
@@ -710,11 +958,70 @@ EVILFLOWERS_REVIEWS_PRIOR_WEIGHT = float(os.getenv("EVILFLOWERS_REVIEWS_PRIOR_WE
 # personal activity history retention
 EVILFLOWERS_ACTIVITY_RETENTION_DAYS = int(os.getenv("EVILFLOWERS_ACTIVITY_RETENTION_DAYS", 365))
 
+# #194: `reads` and `visitors` in GET /api/v1/statistics.
+# ReadEvent holds no personal data, so it outlives the activity history. The statistics span is at most 400 days;
+# the prune never goes below that, and older buckets report `reads: null` rather than a false 0.
+EVILFLOWERS_READ_EVENT_RETENTION_DAYS = max(400, int(os.getenv("EVILFLOWERS_READ_EVENT_RETENTION_DAYS", 800)))
+# One reader re-opening (or a viewer range-fetching) the same file within this window is one read. The portal
+# creates a new user acquisition and downloads the whole file on every open, so 30 minutes absorbs reloads.
+EVILFLOWERS_READ_DEDUP_SECONDS = int(os.getenv("EVILFLOWERS_READ_DEDUP_SECONDS", 1800))
+# Umami web analytics, read server side (the credential never reaches the browser). Empty URL or website = off,
+# and `visitors` is null. Credential: an API key, or a username + password exchanged at /api/auth/login.
+EVILFLOWERS_UMAMI_URL = os.getenv("EVILFLOWERS_UMAMI_URL", "").rstrip("/")
+EVILFLOWERS_UMAMI_WEBSITE_ID = os.getenv("EVILFLOWERS_UMAMI_WEBSITE_ID", "")
+EVILFLOWERS_UMAMI_API_KEY = os.getenv("EVILFLOWERS_UMAMI_API_KEY", "")
+EVILFLOWERS_UMAMI_USERNAME = os.getenv("EVILFLOWERS_UMAMI_USERNAME", "")
+EVILFLOWERS_UMAMI_PASSWORD = os.getenv("EVILFLOWERS_UMAMI_PASSWORD", "")
+# Total time budget (seconds) for all Umami calls of one statistics response; buckets not fetched in time are null.
+EVILFLOWERS_UMAMI_TIMEOUT = float(os.getenv("EVILFLOWERS_UMAMI_TIMEOUT", 2.0))
+
 # OpenAPI
-EVILFLOWERS_OPENAPI_APPS = ["api", "files", "readium", "assistant", "extraction"]
+# URL namespaces (`include(..., app_name)`) documented in the API reference; routes outside any include always are.
+EVILFLOWERS_OPENAPI_APPS = [
+    "api",
+    "files",
+    "readium",
+    "assistant",
+    "extraction",
+    "harvest",
+    "harvest-public",
+    "oai",
+    "dataverse",
+    "opds",
+    "opds2",
+    "mcp",
+]
 
 # Backups
 EVILFLOWERS_BACKUP_PGDUMP_BIN = os.getenv("EVILFLOWERS_BACKUP_PGDUMP_BIN", "pg_dump")
+# Off-peak model work and the graph (#154): cron expressions (`m h dom mon dow`, UTC) of the beat jobs; empty = off.
+# The two model sweeps are off by default: they keep the assistant's model busy for hours (a section or a figure
+# is about a minute on CPU). Suggested on a deployment with the capacity: summaries '*/10 0-3 * * *', figures
+# '5,35 0-3 * * *' (01:00-05:00 in Bratislava in winter). Both yield to chat turns.
+EVILFLOWERS_ASSISTANT_SUMMARISE_SCHEDULE = os.getenv("EVILFLOWERS_ASSISTANT_SUMMARISE_SCHEDULE", "")
+# Publications whose section summaries are on their way at once; a tick only tops this up.
+EVILFLOWERS_ASSISTANT_SUMMARISE_CONCURRENCY = int(os.getenv("EVILFLOWERS_ASSISTANT_SUMMARISE_CONCURRENCY", 1))
+# A publication whose summaries failed (after the job's retries) is swept again after this many hours.
+EVILFLOWERS_ASSISTANT_SUMMARISE_RETRY_HOURS = float(os.getenv("EVILFLOWERS_ASSISTANT_SUMMARISE_RETRY_HOURS", 20))
+EVILFLOWERS_ASSISTANT_DESCRIBE_FIGURES_SCHEDULE = os.getenv("EVILFLOWERS_ASSISTANT_DESCRIBE_FIGURES_SCHEDULE", "")
+# Figures one sweep tick asks for; the next tick declares the next batch once this one is done.
+EVILFLOWERS_ASSISTANT_DESCRIBE_FIGURES_BATCH = int(os.getenv("EVILFLOWERS_ASSISTANT_DESCRIBE_FIGURES_BATCH", 10))
+# Drop and re-project the Apache AGE graph; after the sweep window. Skipped where AGE is not installed.
+EVILFLOWERS_GRAPH_REBUILD_SCHEDULE = os.getenv("EVILFLOWERS_GRAPH_REBUILD_SCHEDULE", "50 4 * * *")
+# Post-processing sweep (#155): references, figure documents and vectors, similarity and graph of every active run
+# not marked with the current POST_PROCESS_VERSION. On by default where extraction is; empty = off.
+EVILFLOWERS_POST_PROCESS_SWEEP_SCHEDULE = os.getenv(
+    "EVILFLOWERS_POST_PROCESS_SWEEP_SCHEDULE", "*/5 * * * *" if EVILFLOWERS_EXTRACTION_ENABLED else ""
+)
+# Post-processing runs in flight at most; each embeds its figures through TEI (the bulk lane).
+EVILFLOWERS_POST_PROCESS_SWEEP_BATCH = int(os.getenv("EVILFLOWERS_POST_PROCESS_SWEEP_BATCH", 4))
+# Runs of one run's post-processing before its job is failed; the sweep skips it until a manual apply.
+EVILFLOWERS_POST_PROCESS_MAX_ATTEMPTS = int(os.getenv("EVILFLOWERS_POST_PROCESS_MAX_ATTEMPTS", 3))
+# Seconds one run's post-processing may take (#192); the hard limit follows two minutes later. Runs on dev take
+# 15-45 s; a run past this fails with the step that overran, instead of holding a worker slot for an hour.
+EVILFLOWERS_POST_PROCESS_SOFT_TIME_LIMIT = int(os.getenv("EVILFLOWERS_POST_PROCESS_SOFT_TIME_LIMIT", 600))
+# Weekly recompute of every section pair with one set of per-language means, before `graph-rebuild`; empty = off.
+EVILFLOWERS_SIMILARITY_REBUILD_SCHEDULE = os.getenv("EVILFLOWERS_SIMILARITY_REBUILD_SCHEDULE", "20 4 * * 0")
 # Orphan cleanup (#30): cron expression (`m h dom mon dow`) of the beat job; unset = off.
 EVILFLOWERS_ORPHAN_CLEANUP_SCHEDULE = os.getenv("EVILFLOWERS_ORPHAN_CLEANUP_SCHEDULE")
 # Orphan directories holding a file younger than this are kept.
@@ -732,6 +1039,10 @@ EVILFLOWERS_BACKUP_EXCLUDE_TABLE_DATA = [
     pattern.strip() for pattern in os.getenv("EVILFLOWERS_BACKUP_EXCLUDE_TABLE_DATA", "").split(",") if pattern.strip()
 ]
 EVILFLOWERS_BACKUP_SCHEDULE = os.getenv("EVILFLOWERS_BACKUP_SCHEDULE")
+# Hard limit (seconds) of the `backup` task (#197); its job kind uses it as the sweeper's `lost` threshold too. The
+# task-level limit overrides CELERY_TASK_TIME_LIMIT, so this is the only knob. Dev takes ~11 min (2 GiB); prod
+# (~26 GiB of PDFs) needs hours and sets 21600.
+EVILFLOWERS_BACKUP_TIME_LIMIT = int(os.getenv("EVILFLOWERS_BACKUP_TIME_LIMIT", 3 * 60 * 60))
 EVILFLOWERS_BACKUP_DESTINATION = os.getenv("EVILFLOWERS_BACKUP_DESTINATION")
 EVILFLOWERS_BACKUP_S3_HOST = os.environ.get("EVILFLOWERS_BACKUP_S3_HOST")
 EVILFLOWERS_BACKUP_S3_ACCESS_KEY = os.environ.get("EVILFLOWERS_BACKUP_S3_ACCESS_KEY")
@@ -821,6 +1132,12 @@ CORS_EXPOSE_HEADERS = [
     "Retry-After",
     # The request's trace id, for the portal's Faro SDK and its error screen (IP-029).
     "Server-Timing",
+    # pdf.js range streaming (#214): none of these is CORS-safelisted, and without Accept-Ranges and
+    # Content-Range a cross-origin viewer silently falls back to downloading the whole file.
+    "Accept-Ranges",
+    "Content-Range",
+    "ETag",
+    "Content-Disposition",
 ]
 # W3C trace context from a browser-instrumented portal (IP-029): without these in the preflight answer the
 # browser drops the request, so a reader's click could never be the root of the trace it causes.
@@ -859,6 +1176,10 @@ CELERY_BROKER_TRANSPORT_OPTIONS = {
 }
 CELERY_TIMEZONE = os.getenv("CELERY_TIMEZONE", TIME_ZONE)
 CELERY_TASK_TRACK_STARTED = True
+# IP-031: the job ledger is built from task events. The catalog worker sends them itself instead of
+# waiting for Flower to switch them on, and a task the catalog queues announces itself (`task-sent`).
+CELERY_WORKER_SEND_TASK_EVENTS = True
+CELERY_TASK_SEND_SENT_EVENT = True
 CELERY_TASK_TIME_LIMIT = int(os.getenv("CELERY_TASK_TIME_LIMIT", 30 * 60))  # Default: 30min
 # Celery's default is os.cpu_count(), the *node's* core count, which ignores the
 # container's CPU limit (16 prefork children in a 4-CPU pod, #129). Unset or 0 keeps
@@ -873,11 +1194,59 @@ CELERY_WORKER_PREFETCH_MULTIPLIER = int(os.getenv("CELERY_WORKER_PREFETCH_MULTIP
 # after the visibility timeout above. Tasks that must not run twice set acks_late=False.
 CELERY_TASK_ACKS_LATE = _bool_env("CELERY_TASK_ACKS_LATE", default=False)
 CELERY_TASK_REJECT_ON_WORKER_LOST = _bool_env("CELERY_TASK_REJECT_ON_WORKER_LOST", default=False)
+# #193: long nightly maintenance (backup, storage audit, rebuilds, prunes) goes to a queue of its own, so
+# a fixed-replica consumer with a long shutdown grace runs it, outside the autoscaled general worker.
+# The general worker does not consume it unless its `--queues` names it (prod's Compose worker does).
+# A direct exchange of the same name, like the service queues (knowledge#14 naming).
+EVILFLOWERS_MAINTENANCE_QUEUE = os.getenv("EVILFLOWERS_MAINTENANCE_QUEUE", "evilflowers.catalog.maintenance")
+_MAINTENANCE_ROUTE = {
+    "queue": EVILFLOWERS_MAINTENANCE_QUEUE,
+    "exchange": EVILFLOWERS_MAINTENANCE_QUEUE,
+    "exchange_type": "direct",
+    "routing_key": EVILFLOWERS_MAINTENANCE_QUEUE,
+}
+EVILFLOWERS_MAINTENANCE_TASKS = (
+    "apps.tasks.tasks.backup",
+    "apps.tasks.tasks.cleanup_orphans",
+    "apps.tasks.tasks.prune_user_activity",
+    "apps.tasks.tasks.prune_read_events",
+    "apps.tasks.tasks.prune_content_disclosures",
+    "apps.tasks.tasks.prune_jobs",
+    "apps.extraction.tasks.similarity_rebuild",
+    "apps.graph.tasks.rebuild_graph",
+    "apps.decider.tasks.edge_sweep",
+    "apps.decider.tasks.mention_sweep",
+    "apps.decider.tasks.subject_sweep",
+    "apps.oai.tasks.reconcile",
+)
 CELERY_TASK_ROUTES = {
     "evilflowers_ocr_worker.*": {"queue": "evilflowers_ocr_worker"},
     "evilflowers_lcpencrypt_worker.*": {"queue": "evilflowers_lcpencrypt_worker"},
     "test.*": {"queue": "test"},
+    **{task: dict(_MAINTENANCE_ROUTE) for task in EVILFLOWERS_MAINTENANCE_TASKS},
 }
 
+
+# #202: bibliographic metadata looked up by ISBN (`apps.core.services.isbn_metadata`), at import when the entry's
+# `evilflowers_metadata_fetch` is on and by `manage.py enrich_from_isbn`. A queue of providers
+# (`apps.core.services.isbn_providers`), asked in order until every missing field has a value: `crossref`,
+# `openlibrary`, `snk` (Slovak National Library, Z39.50), `googlebooks` (only with a key); isbnlib's `openl`, `goob`
+# and `wiki` remain accepted. All free, no subscriptions.
+EVILFLOWERS_ISBN_METADATA_SERVICES = [
+    service.strip()
+    for service in os.getenv("EVILFLOWERS_ISBN_METADATA_SERVICES", "crossref,openlibrary,snk,googlebooks").split(",")
+    if service.strip()
+]
+# Seconds `enrich_from_isbn` waits between two entries, to stay polite to the free services.
+EVILFLOWERS_ISBN_METADATA_DELAY = float(os.getenv("EVILFLOWERS_ISBN_METADATA_DELAY", 1.0))
+# Seconds one provider may take (HTTP request or Z39.50 session).
+EVILFLOWERS_ISBN_METADATA_TIMEOUT = float(os.getenv("EVILFLOWERS_ISBN_METADATA_TIMEOUT", 10))
+# Contact address sent to Crossref (`mailto`, its "polite pool"); empty: the anonymous pool.
+EVILFLOWERS_CROSSREF_MAILTO = os.getenv("EVILFLOWERS_CROSSREF_MAILTO", "")
+# Google Books API key (1Password "Elvira – Google Books API"). Without it `googlebooks` is skipped: keyless
+# requests share a daily quota of 0.
+EVILFLOWERS_GOOGLE_BOOKS_API_KEY = os.getenv("EVILFLOWERS_GOOGLE_BOOKS_API_KEY", "")
+# Slovak National Library union catalogue, Z39.50 `host:port/database`.
+EVILFLOWERS_SNK_Z3950 = os.getenv("EVILFLOWERS_SNK_Z3950", "z3950.snk.sk:1111/clas01")
 
 KAFKA_BROKER_URL = f"{os.getenv('KAFKA_HOST', '127.0.0.1')}:{int(os.getenv('KAFKA_PORT', 9092))}"

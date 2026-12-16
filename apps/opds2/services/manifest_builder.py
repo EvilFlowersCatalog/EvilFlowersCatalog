@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Optional, Sequence, Tuple
 
 from django.urls import reverse
 
@@ -41,6 +41,7 @@ class ManifestBuilder:
         *,
         user=None,
         lending: Optional[LendingState] = None,
+        related: Sequence[Tuple[str, str]] = (),
     ) -> Publication:
         """An OPDS 2.0 publication, as `user` sees it.
 
@@ -48,6 +49,8 @@ class ManifestBuilder:
         link (with copies, holds and availability) or, when the user holds a
         loan, the `.lcpl` link with the loan period. `lending` lets a caller
         that has just changed the loan state pass it in instead of re-reading.
+        `related` is `[(entry_id, title)]` of similar publications in the same
+        catalog (`apps.opds.services.related`, #160): `rel: "related"` links.
         """
         base_url = cls.base_url(request)
         links = [
@@ -64,6 +67,20 @@ class ManifestBuilder:
             links.extend(cls.from_borrow_link(link) for link in resolver.emit_links(entry, user, lending))
         else:
             links.extend(cls._build_acquisition_links(entry, base_url))
+
+        license_link = cls._build_license_link(entry)
+        if license_link is not None:
+            links.append(license_link)
+
+        for related_id, related_title in related:
+            links.append(
+                Link(
+                    href=f"{base_url}{reverse('opds2:publication-detail', kwargs={'catalog_name': entry.catalog.url_name, 'entry_id': related_id})}",
+                    type=OPDS_PUBLICATION_JSON,
+                    rel="related",
+                    title=related_title,
+                )
+            )
 
         return Publication(
             metadata=cls.build_metadata(entry),
@@ -86,6 +103,9 @@ class ManifestBuilder:
                 rel="self",
             )
         ]
+        license_link = cls._build_license_link(entry)
+        if license_link is not None:
+            links.append(license_link)
         images = cls._build_cover_links(entry, base_url)
 
         reading_order = []
@@ -142,6 +162,14 @@ class ManifestBuilder:
             modified=entry.updated_at,
             number_of_pages=entry.page_count or None,
         )
+
+    @staticmethod
+    def _build_license_link(entry: Entry) -> Optional[Link]:
+        """`rel: "license"` (RFC 4946) to the licence of the publication, from `entry.rights` (#177)."""
+        rights = entry.rights or {}
+        if not rights.get("license_url"):
+            return None
+        return Link(href=rights["license_url"], type="text/html", rel="license", title=rights.get("license_name"))
 
     @staticmethod
     def from_borrow_link(link: BorrowLink) -> Link:

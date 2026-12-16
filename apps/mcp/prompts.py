@@ -164,6 +164,48 @@ def _catalog_overview(arguments: Dict[str, str]) -> str:
     )
 
 
+def _study_path(arguments: Dict[str, str]) -> str:
+    topic = arguments["topic"]
+
+    return (
+        f"Plan a study path through this library for **{topic}**.\n\n"
+        "Work in this order:\n"
+        "1. `find_concept` with a short form of the topic (try the Slovak and the English term if the first "
+        "finds nothing), then `get_concept` on the best `key`. Its defining sections are where the topic is "
+        "explained; pick the one that fits best.\n"
+        "2. `section_prerequisites` on that section (`entry_id` and `key`): what to read first. Call it again "
+        "on the prerequisites themselves, once or twice, until nothing new comes back. Order the path so every "
+        "section comes after what it needs; a result with `later: true` is defined further on in the same book, "
+        "say so instead of putting it first.\n"
+        "3. `related_sections` on the main section: where other books explain the same thing, possibly in "
+        "another language. Offer one or two as a second explanation.\n\n"
+        "Present the path as a numbered list. For every step give the book's title, the section and the page "
+        "(`first_page`), and one sentence on why it is there. A section with `section: null` may not be quoted "
+        "outside the reader: name the book and page only. If `available` is false, the library graph is not "
+        "installed: say so and fall back to `search_entries`. Never invent a section or a page."
+    )
+
+
+def _answer_with_citations(arguments: Dict[str, str]) -> str:
+    question = arguments["question"]
+
+    return (
+        f"Answer this question from the library's publications, with citations: **{question}**\n\n"
+        "Work in this order:\n"
+        "1. `content_pack` with the question (add `entry_ids` if I named books). It returns passages labelled "
+        "`E1`, `E2`… with a `url` each, and lists in `withheld` what I may not read.\n"
+        "2. If the pack is thin, `search_content` with other phrasings (the Slovak and the English term), then "
+        "`read` around the best hits for context.\n"
+        "3. Answer only from passages you actually received. After each claim, cite the passage as a Markdown "
+        "link on its label, e.g. [E2](url). Use `cite` with `style: iso690` for a reference list at the end.\n\n"
+        "Rules:\n"
+        "- Never state what a withheld or unread passage says. If the best source is withheld, name the book, "
+        "say that it needs to be borrowed (or read on the library's network) and give its link.\n"
+        "- If the library has nothing on the question, say so instead of answering from general knowledge.\n"
+        "- Quote sparingly; the links take the reader to the exact passage."
+    )
+
+
 _PROMPTS = [
     Prompt(
         name="reading_list",
@@ -213,6 +255,26 @@ _PROMPTS = [
         description="A tour of what the library holds, how it is organised, and what this session can reach.",
         arguments=[],
         builder=_catalog_overview,
+    ),
+    Prompt(
+        name="study_path",
+        title="Plan a study path",
+        description=(
+            "Find where a topic is explained, what to read before it (in order, with pages) and where other "
+            "books explain it too, from the library graph."
+        ),
+        arguments=[_argument("topic", "The topic or concept to study, e.g. 'the CFL condition'.", required=True)],
+        builder=_study_path,
+    ),
+    Prompt(
+        name="answer_with_citations",
+        title="Answer with citations",
+        description=(
+            "Answer a question from inside the library's publications, citing each claim with a link that opens "
+            "the passage, within what your access allows."
+        ),
+        arguments=[_argument("question", "The question to answer.", required=True)],
+        builder=_answer_with_citations,
     ),
 ]
 

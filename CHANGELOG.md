@@ -2,6 +2,51 @@
 
 This changelog suppose to follow rules defined in the [changelog.md](https://changelog.md)
 
+## 0.16.0 : TBD
+
+- **Added**: Extraction runs count attempts ([#140]). Every `/start` or reset starts a new `attempt`. Services send theirs as `?attempt=`, and results of an earlier one get 409 `superseded`. Long jobs poll `GET /extraction/v1/runs/<id>` and report `superseded` when they stop early. Both cases are counted in `evilflowers.extraction.jobs.superseded`. Migration `extraction.0007`
+- **Changed**: Search embeds the query while the lexical query runs (`EVILFLOWERS_SEARCH_EMBED_CONCURRENT`, [#141]). Feed parents/children load inside the feeds query. With `include=facets`, the page's LCP states reuse the availability facet's lookup. A page without LCP titles reads no licenses or reservations
+- **Added**: Off-peak beat sweeps for section summaries (`EVILFLOWERS_ASSISTANT_SUMMARISE_SCHEDULE`) and figure descriptions (`EVILFLOWERS_ASSISTANT_DESCRIBE_FIGURES_SCHEDULE`), and a nightly graph rebuild (`EVILFLOWERS_GRAPH_REBUILD_SCHEDULE`, default `50 4 * * *` UTC) ([#154]). They are the maintenance kinds `maintenance.assistant_summarise_sweep`, `maintenance.assistant_describe_figures_sweep` and `maintenance.graph_rebuild` on `/api/v1/jobs`. The sweeps take the most-read books first and yield to chats. They work in 20-minute slices and resume after a rollout. Both model sweeps are off unless scheduled
+- **Added**: Instance settings a superuser changes without a deploy ([#20]): `GET /api/v1/settings`, `GET/PUT /api/v1/settings/{key}`, MCP `get_setting` / `update_setting`. Keys are declared in code with a JSON Schema; a value resolves stored → `EVILFLOWERS_*` setting → default and is cached in Redis. First keys: `content.default_policy`, `content.cite_base_url`, `content.external_processor_default`, `branding.contact_email` (now also on the licence page), `branding.logo`. Migration `core.0051`
+- **Added**: Portal feature switches ([#212]). The new setting `portal.features` is an object of booleans whose keys belong to the portal. `GET /api/v1/settings?public=true` needs no token and lists only the settings marked `public`. A secret key is never public. `include=capabilities` adds what the deployment can do (`assistant`, `extraction`, `hybrid_search`, `lcp`, `graph`, `harvest`), declared in `apps.core.capabilities`. The portal hides a feature whose capability is false
+- **Added**: Extraction locators ([#171]): run-independent keys for paragraphs, figures and sections that survive a re-extraction (`exact` → `relocated` by quote → `page_only`). `GET /api/v1/locators/{entry_id}/{key}` with a Readium Locator projection, MCP resources `evilflowers://entry/{id}/locator/{key}` and `/outline`, `locator_key` in the citation ledger. Graph section keys no longer contain the run id. Migration `extraction.0011`; `POST_PROCESS_VERSION` 2 backfills through the post-process sweep
+- **Added**: Content policies ([#174]): versioned rule documents (tiers per basis, caps, grants, budget, log) with five presets (`parity`, `open-access`, `licensed-standard`, `licensed-strict`, `campus-only`). REST `/api/v1/content-policies` (list, schema, versions, explain, assign) and MCP `list_content_policies`, `get_content_policy`, `update_content_policy`, `assign_content_policy`, `explain_access`. Resolution entry → catalog (`catalogs.content_policy`) → `content.default_policy` → `parity`. API keys gain `processor: local | external`. Migrations `content.0001`, `content.0002`
+- **Changed**: One content gate, `apps.content.access.decide()`, behind every surface that shows publication text ([#172]): assistant reading tools and bound chats, citations, passages, figures, locators, graph headings and MCP resources. Under `parity` every surface returns what it did before
+- **Added**: PDF range streaming for the viewer ([#214]):
+  - Range contract: CORS exposes `Accept-Ranges`, `Content-Range`, `ETag` and `Content-Disposition`; strong `ETag` and `Last-Modified`; `If-Range`; `HEAD`.
+  - Counting: one open counts once (only a GET without `Range` counts); popularity is bumped with one `UPDATE`.
+  - Signed reusable `stream_url` on user acquisitions (`EVILFLOWERS_FILES_SIGNED_URL_TTL`).
+  - Personalised copies render from a shared normalised base built by a worker (`EVILFLOWERS_PERSONALISED_SHARED_BASE`, `EVILFLOWERS_PERSONALISED_BASE_IDLE_HOURS`).
+  - Ranges reuse a per-open pin.
+- **Fixed**: `UserAcquisition.expire_at` is enforced ([#215]). An expired grant answers `410` with problem type `/user-acquisition-expired` on every read path, shared links included. It is never reused and no longer counts in the content gate. Migration `content.0006`
+- **Added**: Reader grants and a database-free range path (IP-036):
+  - Personalised copies belong to the reader (`EVILFLOWERS_PERSONALISED_COPY_SCOPE=reader|grant`), and re-opens never render again.
+  - Signed-URL ranges of a pinned session run without database queries, with immediate revocation (`EVILFLOWERS_FILES_RANGE_FAST_PATH`).
+  - A new grant's PDF is rendered ahead by a worker (`EVILFLOWERS_PERSONALISED_PRERENDER`).
+  - `DELETE /api/v1/user-acquisitions/{id}` revokes a grant by expiring it.
+- **Changed**: A personal `POST /api/v1/user-acquisitions` reuses a live grant with the same acquisition and page range; another range is a new grant (IP-036)
+- **Fixed**: The library graph works under the app role without superuser rights ([#147]). AGE loads from `$libdir/plugins/age`, and `LOAD 'age'` remains only as a superuser fallback. The graph's existence is read from `pg_catalog`. `graph.0001` passes when the graph cannot be created. `graph_rebuild` names the missing piece
+
+### Upgrade notes (0.16.0)
+
+- ⚠️ `EVILFLOWERS_USER_ACQUISITION_MODE` is removed (IP-036). Remove it from the environment; the catalog warns at start while it is set. Behaviour now matches `single`, with the page range taken into account
+- ⚠️ Expired user acquisitions answer `410` (`/user-acquisition-expired`) instead of downloading (#215). Clients should request a new grant
+- ⚠️ The licence page's "Document ID" is a copy id under `reader` scope, not the user acquisition id. Set `EVILFLOWERS_PERSONALISED_COPY_SCOPE=grant` to keep per-grant copies and ids
+- Every personalised copy re-renders once after the upgrade (new copy names). The worker must run the new tasks `build_personalised_base` and `prerender_personalised_copy`
+- ⚠️ Apache AGE needs evilflowers-postgresql with `$libdir/plugins/age.so` (evilflowers-postgresql#5). A superuser runs `CREATE EXTENSION age` before the catalog migrates and grants the app role `USAGE ON SCHEMA ag_catalog` and `CREATE ON DATABASE` (knowledge#45). Then run `manage.py graph_rebuild`
+
+[#20]: https://github.com/EvilFlowersCatalog/EvilFlowersCatalog/issues/20
+[#140]: https://github.com/EvilFlowersCatalog/EvilFlowersCatalog/issues/140
+[#141]: https://github.com/EvilFlowersCatalog/EvilFlowersCatalog/issues/141
+[#147]: https://github.com/EvilFlowersCatalog/EvilFlowersCatalog/issues/147
+[#154]: https://github.com/EvilFlowersCatalog/EvilFlowersCatalog/issues/154
+[#171]: https://github.com/EvilFlowersCatalog/EvilFlowersCatalog/issues/171
+[#172]: https://github.com/EvilFlowersCatalog/EvilFlowersCatalog/issues/172
+[#174]: https://github.com/EvilFlowersCatalog/EvilFlowersCatalog/issues/174
+[#212]: https://github.com/EvilFlowersCatalog/EvilFlowersCatalog/issues/212
+[#214]: https://github.com/EvilFlowersCatalog/EvilFlowersCatalog/issues/214
+[#215]: https://github.com/EvilFlowersCatalog/EvilFlowersCatalog/issues/215
+
 ## 0.15.0 : 2026-11-12 (The Library Reads Back)
 
 The catalog has learned to read its own books. It searches inside them, explains them and cites the page.

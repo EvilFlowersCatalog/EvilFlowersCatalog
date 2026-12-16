@@ -91,6 +91,7 @@ ENTRY_DETAIL_SCHEMA = {
         "content_truncated": {"type": "boolean"},
         "identifiers": {"type": "object"},
         "citation": {"type": "string"},
+        "rights": {"type": "object", "description": "Licence and TDM reservation (#177)."},
         "table_of_contents": {"type": "array"},
         "cover_url": {"type": "string"},
         "acquisitions": {
@@ -121,6 +122,7 @@ CATALOG_SCHEMA = {
         "title": {"type": "string"},
         "url_name": {"type": "string"},
         "is_public": {"type": "boolean"},
+        "harvestable": {"type": "boolean", "description": "Served over OAI-PMH at /oai (IP-033)."},
         "resource_uri": {"type": "string"},
     },
     "required": ["id", "title", "url_name"],

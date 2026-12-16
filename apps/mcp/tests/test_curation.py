@@ -12,7 +12,9 @@ import uuid
 from django.contrib.auth.models import AnonymousUser
 from django.test import override_settings
 
+from apps.content.policies import PRESETS
 from apps.core.models import ApiKey, Catalog, Category, Entry, Feed, UserCatalog
+from apps.harvest.models import HarvestSource
 from apps.mcp.registry import ToolAccess
 from apps.mcp.tests.test_management import ManagementTestCase
 from apps.mcp.tools import registry
@@ -81,6 +83,8 @@ class WriteSurfaceSweepTests(ManagementTestCase):
             # The administrator check runs before any lookup, so no job need exist.
             "requeue_encryption": {"content_ids": [str(uuid.uuid4())]},
             "reencrypt_publication": {"content_ids": [str(uuid.uuid4())]},
+            # IP-031: background jobs, administrators only, checked before any lookup.
+            "apply_job": {"kind": "maintenance.prune_jobs"},
             # Account tools: each case is something a reader may *not* do. Minting
             # or revoking their own key is allowed, so these aim at someone else.
             "create_user": {"username": "sweep", "name": "Sweep", "surname": "User"},
@@ -92,6 +96,24 @@ class WriteSurfaceSweepTests(ManagementTestCase):
             "update_notification_branding": {"library_name": "Sweep"},
             "send_test_notification": {"notification_type": "license_created"},
             "sync_ldap_profiles": {"dry_run": True},
+            # #20/#174: instance settings and policy documents are superuser-only; assigning needs `manage`.
+            "update_setting": {"key": "content.default_policy", "value": "open-access"},
+            "update_content_policy": {"key": "parity", "document": PRESETS["parity"]},
+            "assign_content_policy": {"key": "open-access", "catalog_id": catalog_id},
+            # IP-034: running a harvest source and pushing an entry need `manage` on the catalog.
+            "run_harvest": {
+                "source_id": str(
+                    HarvestSource.objects.create(
+                        slug="sweep",
+                        name="Sweep",
+                        adapter="oai_pmh",
+                        base_url="https://x.example/oai",
+                        system_key="dataverse_pid",
+                        target_catalog=self.catalog,
+                    ).pk
+                )
+            },
+            "push_entry": {"entry_id": entry_ids[0]},
         }
 
     def test_every_write_tool_refuses_a_reader_of_the_catalog(self):
@@ -162,6 +184,27 @@ class CatalogManagementTests(ManagementTestCase):
         self.ok("update_catalog", {"catalog_id": str(self.catalog.pk), "title": "Still Shared"}, self.manager)
 
         self.assertTrue(UserCatalog.objects.filter(catalog=self.catalog, user=self.reader).exists())
+
+    def test_a_manager_can_expose_the_catalog_over_oai(self):
+        payload = self.ok("update_catalog", {"catalog_id": str(self.catalog.pk), "harvestable": True}, self.manager)
+
+        self.assertTrue(payload["catalog"]["harvestable"])
+        self.catalog.refresh_from_db()
+        self.assertTrue(self.catalog.harvestable)
+
+    def test_a_rename_keeps_the_catalog_harvestable(self):
+        Catalog.objects.filter(pk=self.catalog.pk).update(harvestable=True)
+
+        self.ok("update_catalog", {"catalog_id": str(self.catalog.pk), "title": "Renamed"}, self.manager)
+
+        self.catalog.refresh_from_db()
+        self.assertTrue(self.catalog.harvestable)
+
+    def test_a_new_catalog_can_be_harvestable(self):
+        payload = self.ok(
+            "create_catalog", {"title": "Open", "url_name": "open-oai", "harvestable": True}, self.superuser
+        )
+        self.assertTrue(Catalog.objects.get(pk=payload["catalog"]["id"]).harvestable)
 
     def test_a_reader_cannot_update_the_catalog(self):
         message = self.refused("update_catalog", {"catalog_id": str(self.catalog.pk), "title": "Nope"}, self.reader)

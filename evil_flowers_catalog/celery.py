@@ -151,8 +151,93 @@ if settings.EVILFLOWERS_EXTRACTION_ENABLED and settings.EVILFLOWERS_EXTRACTION_S
         "task": "apps.tasks.tasks.fail_stale_extraction_runs",
         "schedule": crontab(minute=41),
     }
+# IP-031: the reconciler's tick (blocked jobs re-checked, retries, cancels); runs without events become
+# `lost`; finished runs leave after their retention; providers' domain state is re-read daily.
+app.conf.beat_schedule["jobs-reconcile"] = {
+    "task": "apps.tasks.tasks.reconcile_jobs",
+    "schedule": crontab(minute="*"),
+}
+app.conf.beat_schedule["jobs-sync"] = {
+    "task": "apps.tasks.tasks.sync_jobs",
+    "schedule": crontab(hour=4, minute=40),
+}
+app.conf.beat_schedule["jobs-sweep-lost"] = {
+    "task": "apps.tasks.tasks.sweep_jobs",
+    "schedule": crontab(minute="*/10"),
+}
+app.conf.beat_schedule["jobs-prune"] = {
+    "task": "apps.tasks.tasks.prune_jobs",
+    "schedule": crontab(hour=4, minute=10),
+}
+# #154: off-peak model work (off unless scheduled) and the nightly graph rebuild.
+if settings.EVILFLOWERS_ASSISTANT_ENABLED and settings.EVILFLOWERS_ASSISTANT_SUMMARISE_SCHEDULE:
+    app.conf.beat_schedule["assistant-summarise-sweep"] = {
+        "task": "apps.assistant.tasks.summarise_sweep",
+        "schedule": _cron(settings.EVILFLOWERS_ASSISTANT_SUMMARISE_SCHEDULE),
+    }
+if settings.EVILFLOWERS_ASSISTANT_ENABLED and settings.EVILFLOWERS_ASSISTANT_DESCRIBE_FIGURES_SCHEDULE:
+    app.conf.beat_schedule["assistant-describe-figures"] = {
+        "task": "apps.assistant.tasks.describe_figures_sweep",
+        "schedule": _cron(settings.EVILFLOWERS_ASSISTANT_DESCRIBE_FIGURES_SCHEDULE),
+    }
+# #155: post-processing of every active run catches up by itself; similarity means refreshed weekly.
+if settings.EVILFLOWERS_POST_PROCESS_SWEEP_SCHEDULE:
+    app.conf.beat_schedule["extraction-post-process-sweep"] = {
+        "task": "apps.extraction.tasks.post_process_sweep",
+        "schedule": _cron(settings.EVILFLOWERS_POST_PROCESS_SWEEP_SCHEDULE),
+    }
+if settings.EVILFLOWERS_SIMILARITY_REBUILD_SCHEDULE:
+    app.conf.beat_schedule["extraction-similarity-rebuild"] = {
+        "task": "apps.extraction.tasks.similarity_rebuild",
+        "schedule": _cron(settings.EVILFLOWERS_SIMILARITY_REBUILD_SCHEDULE),
+    }
+# #190, #191: the decision model types similar sections and suggests subjects, before the graph rebuild.
+if settings.EVILFLOWERS_DECIDER_URL and settings.EVILFLOWERS_DECIDER_EDGE_SCHEDULE:
+    app.conf.beat_schedule["decider-edge-sweep"] = {
+        "task": "apps.decider.tasks.edge_sweep",
+        "schedule": _cron(settings.EVILFLOWERS_DECIDER_EDGE_SCHEDULE),
+    }
+# #206: after the edge sweep (01:00), before the subject sweep and the graph rebuild.
+if settings.EVILFLOWERS_DECIDER_URL and settings.EVILFLOWERS_DECIDER_MENTION_SCHEDULE:
+    app.conf.beat_schedule["decider-mention-sweep"] = {
+        "task": "apps.decider.tasks.mention_sweep",
+        "schedule": _cron(settings.EVILFLOWERS_DECIDER_MENTION_SCHEDULE),
+    }
+if settings.EVILFLOWERS_DECIDER_URL and settings.EVILFLOWERS_DECIDER_SUBJECT_SCHEDULE:
+    app.conf.beat_schedule["decider-subject-sweep"] = {
+        "task": "apps.decider.tasks.subject_sweep",
+        "schedule": _cron(settings.EVILFLOWERS_DECIDER_SUBJECT_SCHEDULE),
+    }
+if settings.EVILFLOWERS_GRAPH_REBUILD_SCHEDULE:
+    app.conf.beat_schedule["graph-rebuild"] = {
+        "task": "apps.graph.tasks.rebuild_graph",
+        "schedule": _cron(settings.EVILFLOWERS_GRAPH_REBUILD_SCHEDULE),
+    }
+# IP-033: oai_records re-projected nightly (QuerySet.update(), bulk changes, crosswalk upgrades).
+if settings.EVILFLOWERS_OAI_ENABLED and settings.EVILFLOWERS_OAI_RECONCILE_SCHEDULE:
+    app.conf.beat_schedule["oai-reconcile"] = {
+        "task": "apps.oai.tasks.reconcile",
+        "schedule": _cron(settings.EVILFLOWERS_OAI_RECONCILE_SCHEDULE),
+    }
+# IP-034: due sources get a `harvest.run` job. A two-way source's reconcile (changes and deletions no webhook
+# reports, e.g. Dataverse deaccessions) is that source's own schedule, not a beat entry of its connector.
+if settings.EVILFLOWERS_HARVEST_TICK_SCHEDULE:
+    app.conf.beat_schedule["harvest-tick"] = {
+        "task": "apps.harvest.tasks.tick",
+        "schedule": _cron(settings.EVILFLOWERS_HARVEST_TICK_SCHEDULE),
+    }
 # IP-016: drop personal activity history older than the retention window.
 app.conf.beat_schedule["core-prune-user-activity"] = {
     "task": "apps.tasks.tasks.prune_user_activity",
     "schedule": crontab(hour=3, minute=30),
+}
+# #175: the content disclosure log keeps each policy's `log.retention_days`.
+app.conf.beat_schedule["content-prune-disclosures"] = {
+    "task": "apps.tasks.tasks.prune_content_disclosures",
+    "schedule": crontab(hour=3, minute=45),
+}
+# #194: read events (no personal data) outlive the activity history; kept at least the 400-day statistics span.
+app.conf.beat_schedule["core-prune-read-events"] = {
+    "task": "apps.tasks.tasks.prune_read_events",
+    "schedule": crontab(hour=3, minute=40),
 }

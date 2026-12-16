@@ -43,6 +43,14 @@ class MessageForm(Form):
     #: The reader's UI language (`sk`, `en`). The answer is written in it.
     language = forms.CharField(max_length=10, required=False)
 
+    #: The portal page the reader is on (#167), e.g. `/administration/jobs`. Kept only when it looks like a path.
+    portal_path = forms.CharField(required=False)
+
+    def clean_portal_path(self):
+        from apps.assistant.portal import clean_path
+
+        return clean_path(self.cleaned_data.get("portal_path"))
+
     def clean_contexts(self):
         try:
             return contexts.normalize(self.cleaned_data.get("contexts"))
@@ -69,6 +77,13 @@ class ExplainForm(Form):
         if not self.cleaned_data.get("text") and not self.cleaned_data.get("region_id"):
             raise forms.ValidationError("Send the selected `text` or a `region_id`.")
         return self.cleaned_data
+
+
+class FeedbackForm(Form):
+    #: 1 (helpful) or -1 (not helpful).
+    rating = forms.TypedChoiceField(choices=[(1, "1"), (-1, "-1")], coerce=int)
+    #: Why, in the reader's words (IP-030 Q13: exported for a person to anonymise, never sent anywhere).
+    reason = forms.CharField(max_length=2000, strip=True, required=False)
 
 
 class HighlightForm(Form):

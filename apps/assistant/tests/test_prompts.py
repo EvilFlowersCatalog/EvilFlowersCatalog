@@ -12,9 +12,13 @@ from apps.assistant import explain, highlight, prompts, semantic, services, tool
 #: files must not change one byte (the cached prompt prefix and every evaluation so far depend on it).
 #: When a prompt is changed on purpose, update its hash here and record the `assistant_eval` run that justified it.
 PROMPT_HASHES = {
-    # 2026-11-11, #127/#130: reading publications by id, grounding, two-searches stop, citation placement.
-    # Written from the first dev run (#104), NOT yet re-run on elvira-assistant: that run is the follow-up of #130.
-    "chat": "38ec49e52affe2e434476ba421e6e0ec39b552c32a4531a000985ecf571f78ca",
+    # 2026-11-13, IP-030 §7: capability list, evidence first, silent tools, E#/F# citations, answer shape; the
+    # language rule moved to the per-message pin (Q9). NOT yet run through `assistant_eval` on elvira-assistant:
+    # the Phase 0 baseline and the Phase 2 comparison are what justify (or revert) it.
+    # 2026-11-15, #162/#165/#167/#168: search before answering about content, cite only this message's labels,
+    # `search_library_text` for what texts say, no lcp_states hint, `show_in_portal`, no tool names or asking
+    # before a lookup, English term names in Slovak. Not yet run through `assistant_eval` either.
+    "chat": "c4a3d3261e46e65c8575542d31c304fa5be872795c5eab3032e0475db6b55ba8",
     "explain": "78c31a0ef64cd0cd56c2d2b573c7967fe15bfa7632836fda6a0e741599542120",
     "highlight": "e18e507f1b61be651fabf82ea6bebe13a11f95de93c9183f63d8150127805369",
     "semantic": "58e58ff31be28adb45ea2c6890169af7c3e508461df8d1648b7265ae8355d153",
@@ -64,7 +68,8 @@ class PromptTemplateTests(SimpleTestCase):
         self.assertEqual(len(first), 12)
 
     def test_language_rule(self):
-        self.assertTrue(services.language_instruction("sk-SK").endswith(prompts.NOT_CZECH))
-        self.assertNotIn("Czech", services.language_instruction("en"))
-        self.assertIsNone(services.language_instruction("de"))
+        # IP-030 Q9: one rule, in the pin; the system prompt has none of its own.
+        self.assertIn("never Czech", services.language_instruction("sk-SK"))
+        self.assertIn("in English", services.language_instruction("en"))
+        self.assertNotIn("# Language", services.SYSTEM_PROMPT)
         self.assertTrue(explain._language_instruction("sk").endswith(prompts.NOT_CZECH))
