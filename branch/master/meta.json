@@ -3,12 +3,12 @@
   "slug": "master",
   "kind": "branch",
   "commit": {
-    "sha": "0f1e54596caf732ac38261b06f6bd1914e2d5cdc",
-    "short": "0f1e545",
-    "message": "Merge pull request #144 from EvilFlowersCatalog/develop",
-    "author": "Jakub Dubec",
-    "url": "https://github.com/EvilFlowersCatalog/EvilFlowersCatalog/commit/0f1e54596caf732ac38261b06f6bd1914e2d5cdc"
+    "sha": "a89ccd8f7a684a3db66350b2fe63744926ef16d1",
+    "short": "a89ccd8",
+    "message": "Merge pull request #227 from EvilFlowersCatalog/develop",
+    "author": "Tomáš Kordoš",
+    "url": "https://github.com/EvilFlowersCatalog/EvilFlowersCatalog/commit/a89ccd8f7a684a3db66350b2fe63744926ef16d1"
   },
-  "deployed_at": "2026-11-12T21:27:44Z",
+  "deployed_at": "2026-12-16T08:23:52Z",
   "repository": "https://github.com/EvilFlowersCatalog/EvilFlowersCatalog"
 }
